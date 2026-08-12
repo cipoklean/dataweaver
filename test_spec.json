@@ -1,0 +1,19 @@
+{
+  "name": "adult_customers",
+  "source": {
+    "type": "csv",
+    "path": "input.csv"
+  },
+  "transforms": [
+    {
+      "type": "filter",
+      "column": "age",
+      "operator": "gte",
+      "value": 18
+    }
+  ],
+  "sink": {
+    "type": "csv",
+    "path": "output.csv"
+  }
+}

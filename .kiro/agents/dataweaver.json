@@ -1,0 +1,15 @@
+{
+  "name": "dataweaver",
+  "description": "DataWeaver development agent with automatic pytest validation after Kiro file writes",
+  "prompt": "Implement DataWeaver one explicitly authorized phase at a time. Follow the active phase specification, write comprehensive tests, and do not proceed until the user says Continue.",
+  "tools": ["*"],
+  "hooks": {
+    "postToolUse": [
+      {
+        "matcher": "write",
+        "command": "if [ -x .venv/bin/python ]; then .venv/bin/python -m pytest -q; else python3 -m pytest -q; fi",
+        "timeout_ms": 120000
+      }
+    ]
+  }
+}
