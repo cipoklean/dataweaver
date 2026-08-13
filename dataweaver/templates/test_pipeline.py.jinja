@@ -1,0 +1,62 @@
+"""Generated pytest verification for a DataWeaver pipeline."""
+
+from pathlib import Path
+import subprocess
+import sys
+
+import pandas as pd
+
+
+PIPELINE_SCRIPT = Path({{ pipeline_path | py_repr }})
+MOCK_INPUT = Path({{ mock_input_path | py_repr }})
+MOCK_EXPECTED = Path({{ expected_path | py_repr }})
+GENERATED_OUTPUT = Path({{ actual_output_path | py_repr }})
+
+_SUBPROCESS_RUNNER = r"""
+import importlib.util
+from pathlib import Path
+import sys
+
+pipeline_path = Path(sys.argv[1])
+module_spec = importlib.util.spec_from_file_location(
+    "_dataweaver_generated_pipeline",
+    pipeline_path,
+)
+if module_spec is None or module_spec.loader is None:
+    raise RuntimeError(f"Could not load generated pipeline: {pipeline_path}")
+pipeline = importlib.util.module_from_spec(module_spec)
+module_spec.loader.exec_module(pipeline)
+pipeline.SOURCE_PATH = sys.argv[2]
+pipeline.SINK_PATH = sys.argv[3]
+raise SystemExit(pipeline.run_pipeline())
+"""
+
+
+def test_pipeline_execution() -> None:
+    """Run the generated pipeline and compare its CSV output exactly."""
+    assert PIPELINE_SCRIPT.is_file(), f"Missing pipeline script: {PIPELINE_SCRIPT}"
+    assert MOCK_INPUT.is_file(), f"Missing mock input: {MOCK_INPUT}"
+    assert MOCK_EXPECTED.is_file(), f"Missing expected CSV: {MOCK_EXPECTED}"
+    GENERATED_OUTPUT.unlink(missing_ok=True)
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _SUBPROCESS_RUNNER,
+            str(PIPELINE_SCRIPT),
+            str(MOCK_INPUT),
+            str(GENERATED_OUTPUT),
+        ],
+        cwd=Path.cwd(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert GENERATED_OUTPUT.is_file(), "Pipeline did not create its output CSV"
+    actual = pd.read_csv(GENERATED_OUTPUT)
+    expected = pd.read_csv(MOCK_EXPECTED)
+    pd.testing.assert_frame_equal(actual, expected)
+    GENERATED_OUTPUT.unlink()

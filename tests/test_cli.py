@@ -1,0 +1,243 @@
+"""Tests for the Phase 4 Typer command-line interface."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from dataweaver import cli
+from dataweaver.engine import SpecParsingError
+from dataweaver.schemas import PipelineSpec
+
+runner = CliRunner()
+
+
+def pipeline_spec() -> PipelineSpec:
+    """Return a validated pipeline for isolated CLI tests."""
+    return PipelineSpec.model_validate(
+        {
+            "name": "adult_customers",
+            "source": {"type": "csv", "path": "customers.csv"},
+            "transforms": [
+                {
+                    "type": "filter",
+                    "column": "age",
+                    "operator": "gte",
+                    "value": 18,
+                }
+            ],
+            "sink": {"type": "csv", "path": "adults.csv"},
+        }
+    )
+
+
+def install_successful_parser(
+    monkeypatch: pytest.MonkeyPatch,
+    spec: PipelineSpec,
+) -> None:
+    """Replace the external LLM boundary with a deterministic parser double."""
+    class SuccessfulParser:
+        def parse(self, text: str) -> PipelineSpec:
+            assert text == "Keep customers who are at least 18 years old."
+            return spec
+
+    monkeypatch.setattr(cli, "SpecParser", SuccessfulParser)
+
+
+def test_valid_spec_file_generates_python_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec_file = tmp_path / "pipeline.txt"
+    spec_file.write_text(
+        "Keep customers who are at least 18 years old.",
+        encoding="utf-8",
+    )
+    output = tmp_path / "generated" / "pipeline.py"
+    install_successful_parser(monkeypatch, pipeline_spec())
+
+    result = runner.invoke(
+        cli.app,
+        ["build", str(spec_file), "--output", str(output)],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert output.exists()
+    generated_code = output.read_text(encoding="utf-8")
+    assert "PIPELINE_NAME = 'adult_customers'" in generated_code
+    assert "dataframe.loc[dataframe['age'] >= 18].copy()" in generated_code
+    assert "Success:" in result.output
+    assert "Pipeline Summary" in result.output
+    assert "customers.csv" in result.output
+    assert "filter" in result.output
+    assert "adults.csv" in result.output
+
+
+def test_dry_run_prints_code_without_creating_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec_file = tmp_path / "pipeline.txt"
+    spec_file.write_text(
+        "Keep customers who are at least 18 years old.",
+        encoding="utf-8",
+    )
+    output = tmp_path / "must-not-exist.py"
+    install_successful_parser(monkeypatch, pipeline_spec())
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "build",
+            str(spec_file),
+            "--output",
+            str(output),
+            "--dry-run",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert not output.exists()
+    assert "PIPELINE_NAME" in result.output
+    assert "adult_customers" in result.output
+    assert "dry run completed; no file was written" in result.output
+    assert "Pipeline Summary" in result.output
+
+
+def test_parsing_error_exits_nonzero_and_prints_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec_file = tmp_path / "invalid.txt"
+    spec_file.write_text("This is not a usable ETL specification.", encoding="utf-8")
+    output = tmp_path / "pipeline.py"
+
+    class FailingParser:
+        def parse(self, text: str) -> PipelineSpec:
+            raise SpecParsingError(
+                "LLM did not return a valid pipeline specification",
+                attempts=3,
+                last_error="Invalid pipeline shape",
+            )
+
+    monkeypatch.setattr(cli, "SpecParser", FailingParser)
+
+    result = runner.invoke(
+        cli.app,
+        ["build", str(spec_file), "--output", str(output)],
+    )
+
+    assert result.exit_code != 0
+    assert "Error:" in result.output
+    assert "LLM did not return a valid pipeline specification" in result.output
+    assert not output.exists()
+
+
+def test_missing_spec_file_returns_clear_error(tmp_path: Path) -> None:
+    missing = tmp_path / "missing-spec.txt"
+
+    result = runner.invoke(cli.app, ["build", str(missing)])
+
+    assert result.exit_code != 0
+    assert "Error:" in result.output
+    assert "Specification file not found" in result.output
+    assert missing.name in result.output
+
+
+
+def test_with_tests_generates_pipeline_fixtures_and_pytest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec_file = tmp_path / "pipeline.txt"
+    spec_file.write_text(
+        "Keep customers who are at least 18 years old.",
+        encoding="utf-8",
+    )
+    output = tmp_path / "generated" / "pipeline.py"
+    install_successful_parser(monkeypatch, pipeline_spec())
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "build",
+            str(spec_file),
+            "--output",
+            str(output),
+            "--with-tests",
+        ],
+    )
+
+    artifact_directory = output.parent
+    mock_input = artifact_directory / "mock_input.csv"
+    mock_expected = artifact_directory / "mock_expected.csv"
+    generated_test = artifact_directory / "test_pipeline.py"
+    assert result.exit_code == 0, result.output
+    assert output.is_file()
+    assert mock_input.is_file()
+    assert mock_expected.is_file()
+    assert generated_test.is_file()
+    ast.parse(generated_test.read_text(encoding="utf-8"))
+    assert "age" in mock_input.read_text(encoding="utf-8")
+    assert "age" in mock_expected.read_text(encoding="utf-8")
+    assert "Generated Test Suite" in result.output
+    assert "pytest test_pipeline.py" in result.output
+
+
+def test_dry_run_and_with_tests_are_mutually_exclusive(tmp_path: Path) -> None:
+    output = tmp_path / "pipeline.py"
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "build",
+            str(tmp_path / "unused.txt"),
+            "--output",
+            str(output),
+            "--dry-run",
+            "--with-tests",
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "Error:" in result.output
+    assert "--dry-run and --with-tests cannot be used together" in result.output
+    assert not output.exists()
+
+
+
+@pytest.mark.parametrize(
+    "reserved_name",
+    [
+        "mock_input.csv",
+        "mock_expected.csv",
+        "mock_output.csv",
+        "test_pipeline.py",
+        "MOCK_INPUT.CSV",
+    ],
+)
+def test_with_tests_rejects_reserved_pipeline_filenames(
+    tmp_path: Path,
+    reserved_name: str,
+) -> None:
+    output = tmp_path / reserved_name
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "build",
+            str(tmp_path / "unused.txt"),
+            "--output",
+            str(output),
+            "--with-tests",
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "Error:" in result.output
+    assert "reserved for generated test" in result.output
+    assert "artifacts" in result.output
+    assert not output.exists()
