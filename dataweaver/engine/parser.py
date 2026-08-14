@@ -329,8 +329,7 @@ Return only the raw JSON object.
                     "The openai package is required for the OpenAI provider"
                 ) from exc
 
-            import os
-            base_url = os.getenv("OPENAI_BASE_URL")
+            base_url = self.config.base_url
             client_kwargs = {"api_key": self.config.api_key}
             if base_url:
                 client_kwargs["base_url"] = base_url

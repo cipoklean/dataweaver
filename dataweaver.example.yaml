@@ -1,0 +1,7 @@
+# DataWeaver provider configuration template.
+# Never put an API key value in this file. api_key_env names the environment
+# variable that contains the secret.
+provider: openai
+model: gpt-4o-mini
+base_url: null
+api_key_env: OPENAI_API_KEY

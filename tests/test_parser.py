@@ -39,7 +39,16 @@ def isolated_llm_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for variable in (
         "DATAWEAVER_LLM_PROVIDER",
         "DATAWEAVER_LLM_MODEL",
+        "DATAWEAVER_LLM_BASE_URL",
+        "DATAWEAVER_API_KEY_ENV",
+        "DATAWEAVER_LLM_API_KEY",
+        "LLM_PROVIDER",
+        "LLM_MODEL",
+        "LLM_BASE_URL",
+        "LLM_API_KEY_ENV",
+        "LLM_API_KEY",
         "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
         "ANTHROPIC_API_KEY",
     ):
         monkeypatch.delenv(variable, raising=False)

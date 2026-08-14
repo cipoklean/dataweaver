@@ -1,0 +1,23 @@
+version: "3.8"
+
+services:
+  dataweaver:
+    build: .
+    volumes:
+      - ./specs:/app/specs:ro
+      - ./output:/app/output
+    environment:
+      - DATAWEAVER_LLM_PROVIDER
+      - DATAWEAVER_LLM_API_KEY
+      - DATAWEAVER_LLM_BASE_URL
+      - DATAWEAVER_API_KEY_ENV
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL}
+      - ANTHROPIC_API_KEY
+      - DATAWEAVER_LLM_MODEL=${DATAWEAVER_LLM_MODEL}
+    command:
+      - build
+      - specs/example_etl_spec.txt
+      - --output
+      - output/pipeline.py
+      - --with-tests

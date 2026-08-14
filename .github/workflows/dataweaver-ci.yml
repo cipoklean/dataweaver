@@ -1,0 +1,59 @@
+name: Generate and verify DataWeaver pipeline
+
+on:
+  push:
+    paths:
+      - "specs/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-pipeline:
+    runs-on: ubuntu-latest
+    env:
+      DATAWEAVER_LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'openai' }}
+      DATAWEAVER_LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+      DATAWEAVER_LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+      DATAWEAVER_LLM_MODEL: ${{ secrets.LLM_MODEL }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install DataWeaver from GitHub
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "git+https://github.com/${{ github.repository }}.git@${{ github.sha }}" pytest==8.4.1
+
+      - name: Generate pipelines and run automated tests
+        shell: bash
+        run: |
+          shopt -s nullglob
+          spec_files=(specs/*.txt)
+          if (( ${#spec_files[@]} == 0 )); then
+            echo "No .txt specifications found under specs/" >&2
+            exit 1
+          fi
+          for spec_file in "${spec_files[@]}"; do
+            spec_name="$(basename "${spec_file}" .txt)"
+            artifact_directory="output/${spec_name}"
+            dataweaver build "${spec_file}" \
+              --output "${artifact_directory}/generated_pipeline.py" \
+              --with-tests
+            (cd "${artifact_directory}" && pytest test_pipeline.py)
+          done
+
+      - name: Upload generated pipelines
+        uses: actions/upload-artifact@v4
+        with:
+          name: dataweaver-generated-pipeline
+          path: output/
+          if-no-files-found: error

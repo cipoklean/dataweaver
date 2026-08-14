@@ -1,0 +1,1 @@
+Read customers.csv, remove rows with a missing age, keep customers older than 18, rename age to customer_age, and write adults.csv.
