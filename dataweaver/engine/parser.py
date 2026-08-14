@@ -328,7 +328,14 @@ Return only the raw JSON object.
                 raise LLMConfigurationError(
                     "The openai package is required for the OpenAI provider"
                 ) from exc
-            return OpenAIChatClient(OpenAI(api_key=self.config.api_key))
+
+            import os
+            base_url = os.getenv("OPENAI_BASE_URL")
+            client_kwargs = {"api_key": self.config.api_key}
+            if base_url:
+                client_kwargs["base_url"] = base_url
+
+            return OpenAIChatClient(OpenAI(**client_kwargs))
 
         try:
             from anthropic import Anthropic
