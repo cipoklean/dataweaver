@@ -1,6 +1,8 @@
 """Generated pytest verification for a DataWeaver pipeline."""
 
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 
@@ -32,11 +34,28 @@ raise SystemExit(pipeline.run_pipeline())
 """
 
 
+def _read_sink(path: Path) -> pd.DataFrame:
+    """Read one generated sink artifact using the runtime's format settings."""
+{% if spec.sink.type == "csv" %}
+    return pd.read_csv(path)
+{% elif spec.sink.type == "excel" %}
+    return pd.read_excel(path, sheet_name={{ spec.sink.sheet_name | py_repr }})
+{% elif spec.sink.type == "json" %}
+    return pd.read_json(path, orient={{ spec.sink.orientation | py_repr }})
+{% elif spec.sink.type == "parquet" %}
+    return pd.read_parquet(path)
+{% elif spec.sink.type == "sqlite" %}
+    with closing(sqlite3.connect(path)) as connection:
+        table = '"' + {{ spec.sink.table | py_repr }}.replace('"', '""') + '"'
+        return pd.read_sql_query(f"SELECT * FROM {table}", connection)
+{% endif %}
+
+
 def test_pipeline_execution() -> None:
-    """Run the generated pipeline and compare its CSV output exactly."""
+    """Run the generated pipeline and compare its serialized output exactly."""
     assert PIPELINE_SCRIPT.is_file(), f"Missing pipeline script: {PIPELINE_SCRIPT}"
     assert MOCK_INPUT.is_file(), f"Missing mock input: {MOCK_INPUT}"
-    assert MOCK_EXPECTED.is_file(), f"Missing expected CSV: {MOCK_EXPECTED}"
+    assert MOCK_EXPECTED.is_file(), f"Missing expected output: {MOCK_EXPECTED}"
     GENERATED_OUTPUT.unlink(missing_ok=True)
 
     completed = subprocess.run(
@@ -55,8 +74,8 @@ def test_pipeline_execution() -> None:
     )
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert GENERATED_OUTPUT.is_file(), "Pipeline did not create its output CSV"
-    actual = pd.read_csv(GENERATED_OUTPUT)
-    expected = pd.read_csv(MOCK_EXPECTED)
+    assert GENERATED_OUTPUT.is_file(), "Pipeline did not create its output artifact"
+    actual = _read_sink(GENERATED_OUTPUT)
+    expected = _read_sink(MOCK_EXPECTED)
     pd.testing.assert_frame_equal(actual, expected)
     GENERATED_OUTPUT.unlink()

@@ -124,7 +124,7 @@ def test_parser_handles_every_transform_type() -> None:
     assert spec.transforms[3].new_name == "total"
 
 
-def test_system_prompt_contains_role_schema_rules_and_three_examples() -> None:
+def test_system_prompt_contains_role_schema_rules_and_five_examples() -> None:
     parser = SpecParser(client=SequenceClient([]))
 
     messages = parser._build_prompt("Read input.csv and write output.csv")
@@ -141,8 +141,15 @@ def test_system_prompt_contains_role_schema_rules_and_three_examples() -> None:
     assert "filter, drop_null, math_operation, rename_column" in system
     assert "eq, ne, gt, gte, lt, lte" in system
     assert "add, multiply" in system
-    assert system.count(" input:\n") == 3
-    assert system.count(" output:\n") == 3
+    assert "group_by, string_operation, type_cast, deduplicate, sort, add_column, quality_check" in system
+    assert "sum, count, mean, min, max" in system
+    assert "lower, upper, strip, replace, contains" in system
+    assert "csv(path), excel(path, sheet_name), json(path, orientation), parquet(path), and sqlite(path, table)" in system
+    assert "remove rows missing customer_id, add 1 to age, rename customer_id to id" in system
+    assert "strip name into clean_name" in system
+    assert "require total_revenue at least zero and 1 to 100 rows" in system
+    assert system.count(" input:\n") == 5
+    assert system.count(" output:\n") == 5
     assert "<etl_intent>" in messages[1]["content"]
     assert "Read input.csv and write output.csv" in messages[1]["content"]
     assert "</etl_intent>" in messages[1]["content"]
@@ -460,3 +467,117 @@ def test_retry_method_cannot_run_without_active_parse() -> None:
 
     with pytest.raises(RuntimeError, match="during parse"):
         parser._retry_with_feedback("invalid", "error")
+
+
+
+def test_parser_accepts_mocked_response_with_all_new_contracts() -> None:
+    data = {
+        "name": "phase_one",
+        "source": {"type": "json", "path": "input.json", "orientation": "records"},
+        "transforms": [
+            {"type": "string_operation", "column": "name", "operation": "upper", "alias": "name_upper"},
+            {"type": "type_cast", "column": "amount", "target_type": "float"},
+            {"type": "deduplicate", "columns": ["id"], "keep": "last"},
+            {"type": "sort", "column": "amount", "ascending": False},
+            {"type": "add_column", "name": "loaded", "value": True},
+            {"type": "quality_check", "check": "assert_no_nulls", "params": {"columns": ["id"]}},
+            {"type": "group_by", "column": "region", "aggregations": [{"column": "amount", "operation": "sum", "alias": "total"}]},
+        ],
+        "sink": {"type": "sqlite", "path": "output.sqlite", "table": "totals"},
+    }
+    client = SequenceClient([valid_response(data)])
+
+    spec = SpecParser(client=client).parse("Build the complete Phase 1 pipeline.")
+
+    assert [step.type for step in spec.transforms] == [
+        "string_operation",
+        "type_cast",
+        "deduplicate",
+        "sort",
+        "add_column",
+        "quality_check",
+        "group_by",
+    ]
+    assert spec.source.orientation == "records"
+    assert spec.sink.table == "totals"
+    assert len(client.calls) == 1
+
+
+
+def test_every_few_shot_output_validates_as_pipeline_spec() -> None:
+    parser = SpecParser(client=SequenceClient([]))
+    system_prompt = parser._build_prompt("ignored intent")[0]["content"]
+    decoder = json.JSONDecoder()
+    validated: list[PipelineSpec] = []
+
+    for index in range(1, 6):
+        marker = f"Example {index} output:\n"
+        output_start = system_prompt.index(marker) + len(marker)
+        output, _ = decoder.raw_decode(system_prompt[output_start:])
+        validated.append(PipelineSpec.model_validate(output))
+
+    assert len(validated) == 5
+    assert [spec.name for spec in validated] == [
+        "adult_customers",
+        "normalize_customers",
+        "regional_sales",
+        "load_events",
+        "export_users",
+    ]
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        {
+            "type": "group_by",
+            "column": "region",
+            "aggregations": [
+                {"column": "amount", "operation": "mean", "alias": "average"}
+            ],
+        },
+        {
+            "type": "string_operation",
+            "column": "code",
+            "operation": "upper",
+            "alias": "normalized_code",
+        },
+        {"type": "type_cast", "column": "value", "target_type": "float"},
+        {"type": "type_cast", "column": "value", "target_type": "str"},
+        {"type": "type_cast", "column": "value", "target_type": "bool"},
+        {"type": "type_cast", "column": "value", "target_type": "datetime"},
+        {"type": "deduplicate", "columns": ["id"], "keep": "last"},
+        {"type": "sort", "column": "value", "ascending": True},
+        {
+            "type": "quality_check",
+            "check": "assert_range",
+            "params": {"column": "value", "max": 100},
+        },
+    ],
+    ids=[
+        "mean",
+        "upper",
+        "cast-float",
+        "cast-str",
+        "cast-bool",
+        "cast-datetime",
+        "keep-last",
+        "ascending-sort",
+        "max-only-range",
+    ],
+)
+def test_parser_accepts_mocked_extended_option_responses(
+    transform: dict[str, Any],
+) -> None:
+    data = {
+        "name": "extended_option",
+        "source": {"type": "csv", "path": "input.csv"},
+        "transforms": [transform],
+        "sink": {"type": "csv", "path": "output.csv"},
+    }
+    client = SequenceClient([valid_response(data)])
+
+    spec = SpecParser(client=client).parse("Use the requested extended option.")
+
+    assert spec.transforms[0].model_dump(exclude_none=True) == transform
+    assert len(client.calls) == 1

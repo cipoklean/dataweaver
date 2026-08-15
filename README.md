@@ -79,6 +79,28 @@ Use `--dry-run` to print generated Python without writing a file:
 dataweaver build specs/example_etl_spec.txt --dry-run
 ```
 
+## Supported Operations
+
+DataWeaver supports these ordered transforms:
+
+- `filter` with `eq`, `ne`, `gt`, `gte`, `lt`, or `lte`
+- `drop_null`
+- `math_operation` with `add` or `multiply`
+- `rename_column`
+- `group_by` on one column, with named `sum`, `count`, `mean`, `min`, and `max` aggregations
+- `string_operation` with `lower`, `upper`, `strip`, `replace`, or `contains`
+- in-place `type_cast` to `int`, `float`, `str`, `bool`, or `datetime`
+- `deduplicate` with `first` or `last` retention
+- `sort` with an explicit ascending boolean
+- `add_column` with a scalar value
+- `quality_check` with these explicit semantics:
+  - `assert_row_count` enforces inclusive configured minimum and/or maximum row counts
+  - `assert_no_nulls` requires every value in the configured columns to be non-null
+  - `assert_range` requires non-null numeric values within inclusive configured minimum and/or maximum bounds
+  - `assert_unique` requires each combination of the configured columns to be unique
+
+Sources and sinks support CSV (`path`), Excel `.xlsx` (`path`, `sheet_name`), JSON (`path`, `orientation`), Parquet (`path`), and SQLite (`path`, `table`). Format-specific fields are required and unrelated fields are rejected. A pipeline cannot write any ordinary or mixed format to its source path. Separate sheets in one workbook and separate tables in one SQLite database are allowed when their names are genuinely distinct under case-insensitive comparison.
+
 ## Configuration with `dataweaver.yaml`
 
 DataWeaver looks for `dataweaver.yaml`, then `.dataweaver.yaml`, in the current working directory. Copy `dataweaver.example.yaml` as a starting point:
@@ -190,15 +212,17 @@ dataweaver build specs/example_etl_spec.txt \
   --with-tests
 ```
 
-Generated artifacts:
+Generated artifacts use fixed names with extensions matching the configured source and sink formats. The existing CSV names remain unchanged:
 
 ```text
 output/
 ├── generated_pipeline.py
-├── mock_input.csv
-├── mock_expected.csv
+├── mock_input.<source-extension>
+├── mock_expected.<sink-extension>
 └── test_pipeline.py
 ```
+
+For CSV-to-CSV pipelines these are exactly `mock_input.csv` and `mock_expected.csv`. Excel, JSON, Parquet, and SQLite pipelines use `.xlsx`, `.json`, `.parquet`, and `.sqlite` respectively.
 
 Run pytest from the artifact directory:
 
@@ -207,7 +231,7 @@ cd output
 pytest test_pipeline.py
 ```
 
-The generated test runs the pipeline in an isolated subprocess, compares its CSV output with `mock_expected.csv` using `pandas.testing.assert_frame_equal`, and removes the temporary `mock_output.csv` after success. `--with-tests` writes files and cannot be combined with `--dry-run`.
+The generated test runs the pipeline in an isolated subprocess, reads the actual and expected artifacts with the configured sink format, compares them using `pandas.testing.assert_frame_equal`, and removes the temporary `mock_output.<sink-extension>` after success. `--with-tests` writes files and cannot be combined with `--dry-run`. Generated pipeline and test code remain standalone and do not import DataWeaver.
 
 ## CI/CD Integration with GitHub Actions
 

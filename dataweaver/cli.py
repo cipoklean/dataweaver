@@ -13,7 +13,12 @@ from rich.table import Table
 
 from dataweaver.engine import CodeGenerator, SpecParser
 from dataweaver.schemas import PipelineSpec
-from dataweaver.utils import PipelineTestGenerator, generate_mock_data
+from dataweaver.utils import (
+    PipelineTestGenerator,
+    artifact_names_for_spec,
+    generate_mock_data,
+    write_dataframe_fixture,
+)
 
 app = typer.Typer(
     help="Generate deterministic ETL pipelines from plain-English specifications.",
@@ -22,10 +27,8 @@ app = typer.Typer(
 console = Console()
 _TEST_ARTIFACT_NAMES = frozenset(
     {
-        "mock_input.csv",
-        "mock_expected.csv",
-        "mock_output.csv",
         "test_pipeline.py",
+        *(f"mock_{kind}{extension}" for kind in ("input", "expected", "output") for extension in (".csv", ".xlsx", ".json", ".parquet", ".sqlite")),
     }
 )
 
@@ -96,7 +99,7 @@ def build(
     with_tests: bool = typer.Option(
         False,
         "--with-tests",
-        help="Generate mock CSV data and a pytest verification file",
+        help="Generate deterministic mock data and a pytest verification file",
     ),
 ) -> None:
     """Build a Python ETL pipeline from a plain-English specification file."""
@@ -129,15 +132,19 @@ def build(
             with console.status("[bold cyan]Generating tests...[/bold cyan]"):
                 input_df, expected_df = generate_mock_data(spec)
                 artifact_directory = destination.parent
-                mock_input = artifact_directory / "mock_input.csv"
-                mock_expected = artifact_directory / "mock_expected.csv"
-                generated_test = artifact_directory / "test_pipeline.py"
-                input_df.to_csv(mock_input, index=False, lineterminator="\n")
-                expected_df.to_csv(mock_expected, index=False, lineterminator="\n")
+                artifact_names = artifact_names_for_spec(spec)
+                mock_input = artifact_directory / artifact_names["mock_input"]
+                mock_expected = artifact_directory / artifact_names["mock_expected"]
+                generated_test = artifact_directory / artifact_names["test"]
+                write_dataframe_fixture(input_df, mock_input, spec.source)
+                write_dataframe_fixture(expected_df, mock_expected, spec.sink)
                 PipelineTestGenerator().generate_file(
                     spec,
                     generated_test,
                     pipeline_path=destination.name,
+                    mock_input_path=mock_input.name,
+                    expected_path=mock_expected.name,
+                    actual_output_path=artifact_names["mock_output"],
                 )
     except Exception as exc:
         _exit_with_error(str(exc))

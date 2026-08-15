@@ -241,3 +241,54 @@ def test_with_tests_rejects_reserved_pipeline_filenames(
     assert "reserved for generated test" in result.output
     assert "artifacts" in result.output
     assert not output.exists()
+
+
+
+@pytest.mark.parametrize(
+    ("io_type", "extra", "extension"),
+    [
+        ("excel", {"sheet_name": "Data"}, ".xlsx"),
+        ("json", {"orientation": "records"}, ".json"),
+        ("parquet", {}, ".parquet"),
+        ("sqlite", {"table": "records"}, ".sqlite"),
+    ],
+)
+def test_with_tests_uses_extension_matched_artifacts_for_non_csv_io(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    io_type: str,
+    extra: dict[str, str],
+    extension: str,
+) -> None:
+    spec_file = tmp_path / "pipeline.txt"
+    spec_file.write_text("Build a format-specific pipeline.", encoding="utf-8")
+    output = tmp_path / "generated" / "pipeline.py"
+    spec = PipelineSpec.model_validate(
+        {
+            "name": f"cli_{io_type}",
+            "source": {"type": io_type, "path": f"input{extension}", **extra},
+            "transforms": [{"type": "add_column", "name": "loaded", "value": True}],
+            "sink": {"type": io_type, "path": f"output{extension}", **extra},
+        }
+    )
+
+    class FormatParser:
+        def parse(self, text: str) -> PipelineSpec:
+            assert text == "Build a format-specific pipeline."
+            return spec
+
+    monkeypatch.setattr(cli, "SpecParser", FormatParser)
+
+    result = runner.invoke(
+        cli.app,
+        ["build", str(spec_file), "--output", str(output), "--with-tests"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (output.parent / f"mock_input{extension}").is_file()
+    assert (output.parent / f"mock_expected{extension}").is_file()
+    generated_test = output.parent / "test_pipeline.py"
+    assert generated_test.is_file()
+    contents = generated_test.read_text(encoding="utf-8")
+    assert f"mock_input{extension}" in contents
+    assert f"mock_expected{extension}" in contents
