@@ -1,0 +1,15 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Document newly created features",
+      "trigger": "PostFileCreate",
+      "description": "Keep README feature documentation synchronized when new production files are created.",
+      "matcher": "^(?:dataweaver[\\\\/].*\\.(?:py|jinja|css)|pyproject\\.toml)$",
+      "action": {
+        "type": "agent",
+        "prompt": "Inspect only the triggering production file and its current working-tree diff. Decide whether it introduces a genuinely user-visible DataWeaver feature: a public API, CLI command or option, supported operation, source or sink, configuration behavior, dashboard capability, plugin capability, scheduling/versioning behavior, or security/compliance behavior. Ignore refactors, formatting, tests, comments, docstrings, dependency-only changes, and internal fixes. If and only if a real feature is present and README.md does not already document it accurately, update the closest existing README.md section minimally with facts verified from code. Preserve structure and style. Modify no file except README.md, make at most one README edit, and make no write when documentation is already accurate or behavior is uncertain. Do not expose secrets or use network tools."
+      }
+    }
+  ]
+}

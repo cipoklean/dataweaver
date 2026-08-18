@@ -79,6 +79,124 @@ Use `--dry-run` to print generated Python without writing a file:
 dataweaver build specs/example_etl_spec.txt --dry-run
 ```
 
+Use `--preview` to generate and execute the standalone pipeline against deterministic temporary fixtures, then display up to five rows from each input and the actual output. Preview bounds pipeline execution to 30 seconds, terminates the child process tree on timeout, and reports generic failures without child output. It does not save pipeline, fixture, output, test, or version-history artifacts and cannot be combined with `--output`, `--dry-run`, or `--with-tests`:
+
+```console
+dataweaver build specs/example_etl_spec.txt --preview
+```
+
+Every successfully parsed normal build, including `--dry-run`, records immutable local versions under `.dataweaver/versions/`; unchanged latest versions are deduplicated. Preview is excluded. Inspect, compare, or atomically restore specification text with:
+
+```console
+dataweaver history specs/example_etl_spec.txt
+dataweaver diff VERSION_1 VERSION_2
+dataweaver rollback VERSION_1
+```
+
+Create persistent local five-field cron schedules, list or remove them, and start the blocking execution runner with:
+
+```console
+dataweaver schedule specs/example_etl_spec.txt --cron "0 6 * * 1-5" --output output/pipeline.py
+dataweaver schedule list
+dataweaver schedule remove SCHEDULE_ID
+dataweaver schedule run
+```
+
+Schedules are stored in `~/.dataweaver/schedules.json` with absolute specification/output paths and no API keys or resolved credentials. Scheduled executions use the same normal build service as direct builds. Every build attempt appends only the safe fields—spec name, user, UTC timestamp, success/failure status, and processed row count—to `~/.dataweaver/audit.log`; view bounded newest-first entries with:
+
+```console
+dataweaver audit --last 10
+```
+
+## Multi-Source Pipelines
+
+A validated pipeline uses exactly one of `source` or a non-empty `sources` list. In multi-source mode, `sources[0]` is the primary input and each ordered `join` names a declared secondary source by `source` path, one shared `on` key, and `how: inner`, `left`, `right`, or `outer`. Paths must be unique after physical-path normalization; each configured source is loaded once, and a secondary source may feed multiple matching joins. The schema shape is:
+
+```json
+{
+  "name": "orders_with_customers",
+  "sources": [
+    {"type": "csv", "path": "orders.csv"},
+    {"type": "csv", "path": "customers.csv"}
+  ],
+  "transforms": [
+    {"type": "join", "source": "customers.csv", "on": "customer_id", "how": "left"}
+  ],
+  "sink": {"type": "parquet", "path": "joined.parquet"}
+}
+```
+
+`--preview` creates deterministic temporary fixtures, executes the standalone generated pipeline, and displays at most five rows per input and output without saving artifacts or version history. `--with-tests` instead writes one `mock_input_N.<ext>` per source plus the expected sink and generated pytest module.
+
+## Scheduling
+
+Create, inspect, remove, and execute persistent local schedules with the complete schedule syntax:
+
+```console
+dataweaver schedule SPEC_FILE --cron "0 6 * * 1-5" [--output OUTPUT.py]
+dataweaver schedule list
+dataweaver schedule remove SCHEDULE_ID
+dataweaver schedule run
+```
+
+Schedules use standard five-field cron expressions. They are stored at `~/.dataweaver/schedules.json`; specification and optional output paths are persisted as absolute paths, without credentials. `dataweaver schedule run` is the blocking local runner and executes due jobs through the same audited build service as direct builds. It must remain running to trigger jobs; DataWeaver does not install an operating-system service or distributed scheduler.
+
+## Versioning
+
+Every successfully parsed non-preview build records immutable specification text and canonical parsed structure under `.dataweaver/versions/`, deduplicating an unchanged latest version. Dashboard authoring uses the stable logical source path `.dataweaver/dashboard-spec.txt` for the same repository. Version commands are:
+
+```console
+dataweaver history SPEC_FILE
+dataweaver diff VERSION_1 VERSION_2
+dataweaver rollback VERSION_ID
+```
+
+`history` is newest-first for the normalized specification path, `diff` compares both text and parsed structure, and `rollback` atomically restores the selected text to its recorded source path and records the rollback as a new version. Versions are local files rather than a remote collaboration or access-control system.
+
+## Web Dashboard
+
+Launch the blocking local dashboard with:
+
+```console
+dataweaver dashboard
+```
+
+The command runs the installed app with the current Python interpreter and binds Streamlit to `http://localhost:8501`. It does not import Streamlit into the CLI process and does not expose a remote host. The dashboard keeps the current plain-English text, parsed model, generated Python, and verification result in session state; it uses the configured `SpecParser` and `CodeGenerator`, displays syntax-highlighted Python, bounded version/audit tables, and a Graphviz source-to-transform-to-sink DAG. Secondary sources connect to every join whose path has the same normalized physical identity. Plugin labels show only the plugin name and mask labels only the strategy—never plugin parameters, mask columns, scalar values, or raw dataframe contents.
+
+After generation, the dashboard runs deterministic fixture creation, trusted-plugin oracle work, generated-test setup, and pytest inside one isolated child-process tree with a 30-second outer timeout. Timeout cleanup terminates that tree before removing all temporary artifacts. The UI never displays child output or exception text: it reports only fixed status messages and allowlisted pytest result counts. Successful verification records the verified output row count; failed attempts record zero. Editing the specification invalidates prior code, DAG, and verification results. Install the test extra (`python -m pip install -e ".[test]"`) to make pytest available; without pytest, verification reports a failure rather than crashing the app. LLM provider credentials are still required for parsing. The launcher explicitly runs Streamlit headlessly, stays bound to localhost, and does not open a browser. This dashboard is a local authoring tool: it has no authentication, remote deployment, concurrent editing, persistent generated code, production-data preview, or sandbox for trusted plugins.
+
+The complete root CLI syntax is:
+
+```console
+dataweaver --help
+dataweaver build SPEC_FILE [--output OUTPUT.py] [--dry-run] [--with-tests] [--preview]
+dataweaver history SPEC_FILE
+dataweaver diff VERSION_1 VERSION_2
+dataweaver rollback VERSION_ID
+dataweaver audit [--last COUNT]
+dataweaver schedule SPEC_FILE --cron CRON [--output OUTPUT.py]
+dataweaver schedule list
+dataweaver schedule remove SCHEDULE_ID
+dataweaver schedule run
+dataweaver dashboard
+```
+
+`--dry-run`, `--preview`, and `--with-tests` are separate modes; preview cannot be combined with output, dry-run, or test artifacts, and dry-run cannot be combined with test artifacts.
+
+## Plugin System
+
+Custom transforms are trusted local Python modules discovered from `~/.dataweaver/plugins/` in deterministic filename order. Subclass `dataweaver.plugins.TransformPlugin`, assign a conservative lowercase `name`, implement `configure(params)` and `transform(dataframe)`, and reference it with a `plugin` transform. The complete example in **Trusted Local Transform Plugins** below shows this API. Discovery imports and executes plugin code with the current user's permissions: only install plugins you trust. There is no plugin sandbox, signature verification, or permissions boundary, and dashboard verification may execute configured plugins while building deterministic expected results.
+
+## Security & Compliance
+
+Every direct or scheduled build attempt appends exactly `spec_name`, `user`, UTC `timestamp`, `status`, and `rows_processed` to `~/.dataweaver/audit.log`. No API keys, specification text, generated code, plugin parameters, raw rows, or environment values are audit fields. Read bounded newest-first history with:
+
+```console
+dataweaver audit --last 10
+```
+
+The `mask_pii` transform supports `partial`, `full`, and `hash`: partial masking preserves only a minimal recognizable suffix/domain for detected email, phone, SSN, and credit-card shapes (otherwise `***`); full masking replaces every non-null value with `***`; hash emits a deterministic SHA-256 hexadecimal digest. Nulls remain null. Masking reduces accidental display but is not encryption or anonymization, deterministic hashes can permit correlation, and users remain responsible for access controls, retention, legal obligations, and verifying that configured columns contain the intended PII. Keep credentials in environment variables, review repository configuration before use, trust local plugins explicitly, and keep the dashboard on its localhost binding.
+
 ## Supported Operations
 
 DataWeaver supports these ordered transforms:
@@ -98,8 +216,35 @@ DataWeaver supports these ordered transforms:
   - `assert_no_nulls` requires every value in the configured columns to be non-null
   - `assert_range` requires non-null numeric values within inclusive configured minimum and/or maximum bounds
   - `assert_unique` requires each combination of the configured columns to be unique
+- `join` against a declared secondary source by configured path, on one shared key, using `inner`, `left`, `right`, or `outer`
+- `plugin` for trusted local `TransformPlugin` implementations with recursive JSON-object parameters
+- `mask_pii` on non-empty unique columns using deterministic `partial`, `full`, or SHA-256 `hash` masking
 
-Sources and sinks support CSV (`path`), Excel `.xlsx` (`path`, `sheet_name`), JSON (`path`, `orientation`), Parquet (`path`), and SQLite (`path`, `table`). Format-specific fields are required and unrelated fields are rejected. A pipeline cannot write any ordinary or mixed format to its source path. Separate sheets in one workbook and separate tables in one SQLite database are allowed when their names are genuinely distinct under case-insensitive comparison.
+Pipelines may use either one `source` or a non-empty `sources` list. In multi-source mode the first source is primary, every source is loaded once, and ordered `join` transforms reference secondary sources by their configured path. Source paths must remain unambiguous after physical-path normalization.
+
+Sources and sinks support CSV (`path`), Excel `.xlsx` (`path`, `sheet_name`), JSON (`path`, `orientation`), Parquet (`path`), and SQLite (`path`, `table`). Format-specific fields are required and unrelated fields are rejected. A pipeline cannot write any ordinary or mixed format to any source path. Separate sheets in one workbook and separate tables in one SQLite database are allowed when their names are genuinely distinct under case-insensitive comparison.
+
+## Trusted Local Transform Plugins
+
+Place plugin modules in `~/.dataweaver/plugins/` (on Windows, under the current user's home directory). Files are discovered in deterministic filename order; private files are ignored. A plugin subclasses `dataweaver.plugins.TransformPlugin`, declares a conservative lowercase name, and returns a pandas DataFrame:
+
+```python
+import pandas as pd
+from dataweaver.plugins import TransformPlugin
+
+
+class AddScore(TransformPlugin):
+    name = "add_score"
+
+    def configure(self, params: dict[str, object]) -> None:
+        self.factor = float(params.get("factor", 1))
+
+    def transform(self, dataframe: pd.DataFrame) -> pd.DataFrame:
+        dataframe["score"] = dataframe["value"] * self.factor
+        return dataframe
+```
+
+Plugin modules execute as **trusted local code** during discovery and pipeline execution. Only install plugins you trust. Generated plugin pipelines embed their own discovery/execution adapter, validate DataFrame results, and do not import DataWeaver themselves; installed plugins may still import the package base class shown above. For deterministic mock artifacts, place quality checks before plugins; when one secondary source is reused by multiple joins, place plugins after the final join. Mock generation rejects layouts that would replay trusted plugin side effects.
 
 ## Configuration with `dataweaver.yaml`
 
@@ -222,7 +367,7 @@ output/
 └── test_pipeline.py
 ```
 
-For CSV-to-CSV pipelines these are exactly `mock_input.csv` and `mock_expected.csv`. Excel, JSON, Parquet, and SQLite pipelines use `.xlsx`, `.json`, `.parquet`, and `.sqlite` respectively.
+For CSV-to-CSV single-source pipelines these are exactly `mock_input.csv` and `mock_expected.csv`. Excel, JSON, Parquet, and SQLite pipelines use `.xlsx`, `.json`, `.parquet`, and `.sqlite` respectively. Multi-source pipelines emit one ordered artifact per source—`mock_input_1.<ext>`, `mock_input_2.<ext>`, and so on—while preserving the configured source order.
 
 Run pytest from the artifact directory:
 

@@ -14,7 +14,9 @@ from typing import Any
 import pandas as pd
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
+from dataweaver.plugins import TransformPlugin, execute_plugin
 from dataweaver.schemas import PipelineSpec, SinkConfig, SourceConfig
+from dataweaver.security import DataMasker
 
 _TEST_TEMPLATE_NAME = "test_pipeline.py.jinja"
 _MINIMUM_ROWS = 6
@@ -31,6 +33,23 @@ _FORMAT_EXTENSIONS = {
     "parquet": ".parquet",
     "sqlite": ".sqlite",
 }
+
+
+@dataclass(frozen=True)
+class SourceMockData:
+    """One deterministic source fixture in configured declaration order."""
+
+    config: SourceConfig
+    dataframe: pd.DataFrame
+    artifact_name: str
+
+
+@dataclass(frozen=True)
+class MultiSourceMockResult:
+    """Ordered multi-source fixtures and their exact transformed output."""
+
+    sources: tuple[SourceMockData, ...]
+    expected: pd.DataFrame
 
 
 @dataclass
@@ -368,6 +387,13 @@ def _analyze_columns(spec: PipelineSpec) -> list[_ColumnPlan]:
             arithmetic_lineage.pop(step.name, None)
             aggregation_lineage.pop(step.name, None)
             string_lineage.pop(step.name, None)
+        elif step.type == "join":
+            assert step.on is not None
+            require(step.on)
+        elif step.type == "mask_pii":
+            assert step.columns is not None
+            for column in step.columns:
+                require(column)
         elif step.type == "quality_check":
             assert step.check is not None and step.params is not None
             if step.check in {"assert_no_nulls", "assert_unique"}:
@@ -570,9 +596,7 @@ def _column_values(plan: _ColumnPlan, row_count: int) -> list[Any]:
     if plan.row_marker:
         values: list[Any] = [f"row_{index}" for index in range(row_count)]
     elif plan.group_key:
-        values = [
-            f"group_{index // plan.group_size + 1}" for index in range(row_count)
-        ]
+        values = [f"group_{index // plan.group_size + 1}" for index in range(row_count)]
     elif kind == "datetime":
         values = [f"2024-01-{index + 1:02d}" for index in range(row_count)]
     elif kind == "bool":
@@ -614,9 +638,20 @@ def _column_values(plan: _ColumnPlan, row_count: int) -> list[Any]:
     return values
 
 
-def _apply_transforms(input_df: pd.DataFrame, spec: PipelineSpec) -> pd.DataFrame:
-    """Apply the generated runtime's pandas semantics to a dataframe copy."""
+def _apply_transforms(
+    input_df: pd.DataFrame,
+    spec: PipelineSpec,
+    *,
+    secondary_sources: dict[str, pd.DataFrame] | None = None,
+    plugin_directory: str | Path | None = None,
+    plugin_registry: dict[str, TransformPlugin] | None = None,
+    join_mock_builder: Callable[[Any, pd.DataFrame, pd.DataFrame | None], pd.DataFrame]
+    | None = None,
+    stop_before_plugins: bool = False,
+) -> pd.DataFrame:
+    """Apply generated runtime semantics with injectable joins and plugins."""
     dataframe = input_df.copy(deep=True)
+    available_secondary = {} if secondary_sources is None else secondary_sources
     for index, step in enumerate(spec.transforms, start=1):
         if step.type == "filter":
             series = dataframe[step.column]
@@ -681,6 +716,56 @@ def _apply_transforms(input_df: pd.DataFrame, spec: PipelineSpec) -> pd.DataFram
             dataframe = dataframe.sort_values(by=step.column, ascending=step.ascending)
         elif step.type == "add_column":
             dataframe[step.name] = step.value
+        elif step.type == "join":
+            assert step.source is not None and step.on is not None
+            join_identity = SourceConfig(
+                type="csv", path=step.source
+            ).physical_path_identity()
+            join_source = available_secondary.get(join_identity)
+            if join_mock_builder is not None:
+                join_source = join_mock_builder(step, dataframe, join_source)
+                available_secondary[join_identity] = join_source
+            if join_source is None:
+                raise KeyError(
+                    f"step {index} join source is unavailable: {step.source}"
+                )
+            if step.on not in dataframe.columns:
+                raise KeyError(
+                    f"step {index} join primary: missing column(s): {step.on}"
+                )
+            if step.on not in join_source.columns:
+                raise KeyError(
+                    f"step {index} join source {step.source}: "
+                    f"missing column(s): {step.on}"
+                )
+            dataframe = dataframe.merge(
+                join_source,
+                on=step.on,
+                how=step.how,
+            )
+        elif step.type == "plugin":
+            if stop_before_plugins:
+                break
+            assert step.name is not None and isinstance(step.params, dict)
+            try:
+                dataframe = execute_plugin(
+                    step.name,
+                    dataframe,
+                    step.params,
+                    plugin_directory=plugin_directory,
+                    registry=plugin_registry,
+                )
+            except Exception as exc:
+                directory = (
+                    Path.home() / ".dataweaver" / "plugins"
+                    if plugin_directory is None
+                    else Path(plugin_directory).expanduser()
+                )
+                raise type(exc)(f"{exc} (plugin directory: {directory})") from exc
+        elif step.type == "mask_pii":
+            assert step.columns is not None and step.strategy is not None
+            for column in step.columns:
+                dataframe = DataMasker.mask_column(dataframe, column, step.strategy)
         elif step.type == "quality_check":
             _assert_quality(dataframe, step, index)
     return dataframe.reset_index(drop=True)
@@ -700,12 +785,18 @@ def _assert_quality(dataframe: pd.DataFrame, step: Any, index: int) -> None:
     params = step.params
     if step.check == "assert_row_count":
         if params.min is not None and len(dataframe) < params.min:
-            raise _MockQualityError(f"Mock data cannot satisfy row-count minimum at step {index}")
+            raise _MockQualityError(
+                f"Mock data cannot satisfy row-count minimum at step {index}"
+            )
         if params.max is not None and len(dataframe) > params.max:
-            raise _MockQualityError(f"Mock data cannot satisfy row-count maximum at step {index}")
+            raise _MockQualityError(
+                f"Mock data cannot satisfy row-count maximum at step {index}"
+            )
     elif step.check == "assert_no_nulls":
         if dataframe[params.columns].isna().any().any():
-            raise _MockQualityError(f"Mock data cannot satisfy no-nulls check at step {index}")
+            raise _MockQualityError(
+                f"Mock data cannot satisfy no-nulls check at step {index}"
+            )
     elif step.check == "assert_range":
         series = dataframe[params.column]
         invalid_types = _range_type_names(series)
@@ -721,9 +812,13 @@ def _assert_quality(dataframe: pd.DataFrame, step: Any, index: int) -> None:
         if params.max is not None:
             invalid |= series > params.max
         if invalid.any():
-            raise _MockQualityError(f"Mock data cannot satisfy range check at step {index}")
+            raise _MockQualityError(
+                f"Mock data cannot satisfy range check at step {index}"
+            )
     elif dataframe.duplicated(subset=params.columns, keep=False).any():
-        raise _MockQualityError(f"Mock data cannot satisfy uniqueness check at step {index}")
+        raise _MockQualityError(
+            f"Mock data cannot satisfy uniqueness check at step {index}"
+        )
 
 
 def write_dataframe_fixture(
@@ -748,10 +843,11 @@ def write_dataframe_fixture(
     return destination
 
 
-def _read_dataframe_fixture(
+def read_dataframe_fixture(
     path: str | Path,
     config: SourceConfig | SinkConfig,
 ) -> pd.DataFrame:
+    """Deserialize a dataframe exactly as the generated runtime handles a format."""
     source = Path(path)
     if config.type == "csv":
         return pd.read_csv(source)
@@ -766,22 +862,64 @@ def _read_dataframe_fixture(
         return pd.read_sql_query(f"SELECT * FROM {quoted}", connection)
 
 
-def _normalize_source(input_df: pd.DataFrame, spec: PipelineSpec) -> pd.DataFrame:
-    if spec.source.type == "csv":
+def _normalize_source(input_df: pd.DataFrame, source: SourceConfig) -> pd.DataFrame:
+    """Round-trip one fixture through its configured source serialization."""
+    if source.type == "csv":
         csv_buffer = StringIO()
         input_df.to_csv(csv_buffer, index=False, lineterminator="\n")
         csv_buffer.seek(0)
         return pd.read_csv(csv_buffer)
     with TemporaryDirectory(prefix="dataweaver-mock-") as temporary_directory:
-        path = Path(temporary_directory) / ("source" + _FORMAT_EXTENSIONS[spec.source.type])
-        write_dataframe_fixture(input_df, path, spec.source)
-        return _read_dataframe_fixture(path, spec.source)
+        path = Path(temporary_directory) / ("source" + _FORMAT_EXTENSIONS[source.type])
+        write_dataframe_fixture(input_df, path, source)
+        return read_dataframe_fixture(path, source)
 
 
-def generate_mock_data(spec: PipelineSpec) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Create deterministic input and exact expected output dataframes."""
+def _reject_plugin_before_quality_retry(spec: PipelineSpec) -> None:
+    """Reject mock layouts that could replay a stateful plugin on retries."""
+    first_plugin_step = next(
+        (
+            index
+            for index, step in enumerate(spec.transforms, start=1)
+            if step.type == "plugin"
+        ),
+        None,
+    )
+    if first_plugin_step is None:
+        return
+    later_quality_step = next(
+        (
+            index
+            for index, step in enumerate(spec.transforms, start=1)
+            if index > first_plugin_step and step.type == "quality_check"
+        ),
+        None,
+    )
+    if later_quality_step is not None:
+        raise ValueError(
+            "Cannot generate deterministic mock data: "
+            f"quality_check step {later_quality_step} follows plugin step "
+            f"{first_plugin_step}; place quality checks before plugins so "
+            "candidate retries never execute a plugin more than once"
+        )
+
+
+def generate_mock_data(
+    spec: PipelineSpec,
+    *,
+    plugin_directory: str | Path | None = None,
+    plugin_registry: dict[str, TransformPlugin] | None = None,
+    _stop_before_plugins: bool = False,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Create legacy input and output with side-effect-safe plugin ordering."""
     if not isinstance(spec, PipelineSpec):
         raise TypeError("spec must be a validated PipelineSpec instance")
+    if spec.source is None:
+        raise ValueError(
+            "generate_mock_data supports single-source specs; "
+            "use generate_multi_source_mock_data for sources"
+        )
+    _reject_plugin_before_quality_retry(spec)
     plans = _analyze_columns(spec)
     row_minimums = [
         step.params.min
@@ -816,9 +954,15 @@ def generate_mock_data(spec: PipelineSpec) -> tuple[pd.DataFrame, pd.DataFrame]:
         input_df = pd.DataFrame(
             {plan.name: _column_values(plan, row_count) for plan in plans}
         )
-        runtime_input_df = _normalize_source(input_df, spec)
+        runtime_input_df = _normalize_source(input_df, spec.source)
         try:
-            expected_df = _apply_transforms(runtime_input_df, spec)
+            expected_df = _apply_transforms(
+                runtime_input_df,
+                spec,
+                plugin_directory=plugin_directory,
+                plugin_registry=plugin_registry,
+                stop_before_plugins=_stop_before_plugins,
+            )
         except _MockQualityError as exc:
             last_quality_error = exc
             continue
@@ -828,14 +972,505 @@ def generate_mock_data(spec: PipelineSpec) -> tuple[pd.DataFrame, pd.DataFrame]:
     ) from last_quality_error
 
 
-def artifact_names_for_spec(spec: PipelineSpec) -> dict[str, str]:
-    """Return fixed extension-matched verification artifact names."""
+def generate_preview_mock_data(
+    spec: PipelineSpec,
+    *,
+    plugin_directory: str | Path | None = None,
+    plugin_registry: dict[str, TransformPlugin] | None = None,
+) -> pd.DataFrame:
+    """Create deterministic single-source preview input without running plugins."""
+    input_df, _ = generate_mock_data(
+        spec,
+        plugin_directory=plugin_directory,
+        plugin_registry=plugin_registry,
+        _stop_before_plugins=True,
+    )
+    return input_df
+
+
+def _join_mock_values(
+    series: pd.Series,
+    row_count: int,
+    how: str,
+) -> list[Any]:
+    """Create deterministic right keys for one active post-transform domain."""
+    available = series.dropna().drop_duplicates().tolist()
+    if not available:
+        raise ValueError("the transformed primary key has no non-null values")
+
+    needs_left_only = how in {"left", "outer"}
+    if needs_left_only and len(available) < 2:
+        raise ValueError(
+            "the transformed primary key needs at least two distinct values to "
+            f"exercise a {how} join"
+        )
+    matched = available[1:] if len(available) > 1 else available
+
+    needs_right_only = how in {"right", "outer"}
+    unmatched: Any = None
+    if needs_right_only:
+        first = available[0]
+        if isinstance(first, bool):
+            missing_boolean = next(
+                (candidate for candidate in (False, True) if candidate not in available),
+                None,
+            )
+            if missing_boolean is not None:
+                unmatched = missing_boolean
+            elif not series.isna().any():
+                unmatched = None
+            else:
+                raise ValueError(
+                    "the boolean key domain has no value available for a right-only row"
+                )
+        elif pd.api.types.is_number(first):
+            unmatched = max(available) + 1
+        elif isinstance(first, pd.Timestamp):
+            unmatched = max(available) + pd.Timedelta(days=1)
+        elif isinstance(first, str):
+            unmatched = first + "__dataweaver_unmatched"
+            while unmatched in available:
+                unmatched += "_"
+        else:
+            unmatched = f"{first}__dataweaver_unmatched"
+
+    match_slots = row_count - int(needs_right_only)
+    values = [matched[index % len(matched)] for index in range(match_slots)]
+    if needs_right_only:
+        values.append(unmatched)
+    return values
+
+
+def _join_domain_states(
+    left: pd.Series,
+    right: pd.Series,
+    key: str,
+) -> set[str]:
+    """Return pandas merge-domain states for actual post-reader key series."""
+    left_keys = pd.DataFrame({key: left}).drop_duplicates()
+    right_keys = pd.DataFrame({key: right}).drop_duplicates()
+    indicator = "__dataweaver_join_state"
+    while indicator == key:
+        indicator += "_"
+    probe = left_keys.merge(
+        right_keys,
+        on=key,
+        how="outer",
+        indicator=indicator,
+    )
+    return set(probe[indicator].tolist())
+
+
+def _required_join_domain_states(how: str) -> set[str]:
+    """Return coverage required for one join mode to be representative."""
+    required = {"both"}
+    if how in {"left", "outer"}:
+        required.add("left_only")
+    if how in {"right", "outer"}:
+        required.add("right_only")
+    return required
+
+
+def _multi_source_join_keys(spec: PipelineSpec) -> dict[str, list[str]]:
+    """Return ordered distinct join keys for every referenced secondary."""
+    keys_by_identity: dict[str, list[str]] = {}
+    for step in spec.transforms:
+        if step.type != "join":
+            continue
+        assert step.source is not None and step.on is not None
+        identity = SourceConfig(type="csv", path=step.source).physical_path_identity()
+        keys = keys_by_identity.setdefault(identity, [])
+        if step.on not in keys:
+            keys.append(step.on)
+    return keys_by_identity
+
+
+def _multi_source_primary_plans(
+    spec: PipelineSpec,
+    plans: list[_ColumnPlan],
+) -> list[_ColumnPlan]:
+    """Exclude repeated-source keys introduced by an earlier join."""
+    first_required_step: dict[str, int] = {}
+    first_source_join: dict[str, int] = {}
+    first_key_join: dict[tuple[str, str], int] = {}
+    for index, step in enumerate(spec.transforms, start=1):
+        required: list[str] = []
+        if step.column is not None:
+            required.append(step.column)
+        required.extend(step.columns or [])
+        if step.type == "group_by":
+            required.extend(
+                aggregation.column for aggregation in step.aggregations or []
+            )
+        if step.type == "quality_check" and step.params is not None:
+            if step.check in {"assert_no_nulls", "assert_unique"}:
+                required.extend(step.params.columns)
+            elif step.check == "assert_range":
+                required.append(step.params.column)
+        if step.type == "join":
+            assert step.source is not None and step.on is not None
+            required.append(step.on)
+            identity = SourceConfig(
+                type="csv", path=step.source
+            ).physical_path_identity()
+            first_source_join.setdefault(identity, index)
+            first_key_join.setdefault((identity, step.on), index)
+        for column in required:
+            first_required_step.setdefault(column, index)
+
+    introduced_keys = {
+        key
+        for (identity, key), key_index in first_key_join.items()
+        if first_source_join[identity] < first_required_step[key] <= key_index
+    }
+    return [plan for plan in plans if plan.name not in introduced_keys]
+
+
+def generate_multi_source_mock_data(
+    spec: PipelineSpec,
+    *,
+    plugin_directory: str | Path | None = None,
+    plugin_registry: dict[str, TransformPlugin] | None = None,
+    _stop_before_plugins: bool = False,
+) -> MultiSourceMockResult:
+    """Create ordered source fixtures with side-effect-safe plugin ordering."""
     if not isinstance(spec, PipelineSpec):
         raise TypeError("spec must be a validated PipelineSpec instance")
-    source_extension = _FORMAT_EXTENSIONS[spec.source.type]
+    if spec.sources is None:
+        raise ValueError("spec must use the multi-source sources field")
+    _reject_plugin_before_quality_retry(spec)
+
+    plans = _analyze_columns(spec)
+    primary_plans = _multi_source_primary_plans(spec, plans)
+    plan_by_name = {plan.name: plan for plan in plans}
+    join_keys_by_identity = _multi_source_join_keys(spec)
+    row_minimums = [
+        step.params.min
+        for step in spec.transforms
+        if step.type == "quality_check"
+        and step.check == "assert_row_count"
+        and step.params.min is not None
+    ]
+    base_row_count = max(
+        _MINIMUM_ROWS,
+        max((len(plan.filters) * 2 + 2 for plan in plans), default=0),
+        max(row_minimums, default=0),
+    )
+    allow_zero_rows = any(
+        step.type == "quality_check"
+        and step.check == "assert_row_count"
+        and step.params.max == 0
+        for step in spec.transforms
+    )
+    candidate_counts = [
+        base_row_count,
+        *range(base_row_count - 1, -1 if allow_zero_rows else 0, -1),
+        *range(base_row_count + 1, base_row_count * 4 + 21),
+    ]
+    source_by_identity = {
+        source.physical_path_identity(): source for source in spec.sources[1:]
+    }
+    join_step_indices = {
+        id(step): index
+        for index, step in enumerate(spec.transforms, start=1)
+        if step.type == "join"
+    }
+    join_source_identities = [
+        SourceConfig(type="csv", path=step.source).physical_path_identity()
+        for step in spec.transforms
+        if step.type == "join" and step.source is not None
+    ]
+    requires_join_replay = len(join_source_identities) != len(
+        set(join_source_identities)
+    )
+    planning_spec: PipelineSpec | None = None
+    if requires_join_replay:
+        last_join_position = max(
+            position
+            for position, step in enumerate(spec.transforms)
+            if step.type == "join"
+        )
+        plugin_position = next(
+            (
+                position
+                for position, step in enumerate(
+                    spec.transforms[: last_join_position + 1], start=1
+                )
+                if step.type == "plugin"
+            ),
+            None,
+        )
+        if plugin_position is not None:
+            raise ValueError(
+                "Cannot generate multi-source mock data: "
+                f"plugin step {plugin_position} precedes the final join; "
+                "deterministic join planning does not execute plugins before joins"
+            )
+        planning_spec = spec.model_copy(
+            update={"transforms": spec.transforms[: last_join_position + 1]}
+        )
+
+    last_quality_error: _MockQualityError | None = None
+    for row_count in candidate_counts:
+        primary = pd.DataFrame(
+            {
+                plan.name: _column_values(plan, row_count)
+                for plan in primary_plans
+            },
+            index=range(row_count),
+        ).reset_index(drop=True)
+        raw_secondary: dict[str, pd.DataFrame] = {}
+        for source_index, source in enumerate(spec.sources[1:], start=2):
+            identity = source.physical_path_identity()
+            columns: dict[str, list[Any]] = {
+                f"__dataweaver_source_{source_index}_value": [
+                    f"source_{source_index}_row_{index}"
+                    for index in range(row_count)
+                ]
+            }
+            for key in join_keys_by_identity.get(identity, []):
+                plan = plan_by_name.get(key, _ColumnPlan(name=key))
+                columns[key] = _column_values(plan, row_count)
+            raw_secondary[identity] = pd.DataFrame(columns)
+
+        runtime_primary = _normalize_source(primary, spec.sources[0])
+
+        def join_failure(
+            step: Any,
+            left: pd.DataFrame,
+            reason: str,
+            right_dtype: str = "unavailable",
+        ) -> ValueError:
+            assert step.source is not None and step.on is not None
+            assert step.how is not None
+            step_index = join_step_indices[id(step)]
+            identity = SourceConfig(
+                type="csv", path=step.source
+            ).physical_path_identity()
+            source = source_by_identity[identity]
+            left_dtype = str(left[step.on].dtype)
+            return ValueError(
+                "Cannot generate multi-source mock data: "
+                f"step {step_index} {step.how} join source '{step.source}' "
+                f"({source.type}) on '{step.on}' cannot preserve representative "
+                f"keys after {source.type} round-trip "
+                f"(left dtype {left_dtype}, secondary dtype {right_dtype}): "
+                f"{reason}"
+            )
+
+        def validate_join_source(
+            step: Any,
+            left: pd.DataFrame,
+            normalized: pd.DataFrame,
+        ) -> pd.DataFrame:
+            """Verify one complete right fixture against its active left domain."""
+            assert step.source is not None and step.on is not None
+            assert step.how is not None
+            if step.on not in left.columns:
+                raise KeyError(f"join primary is missing mock key column: {step.on}")
+            if step.on not in normalized.columns:
+                raise join_failure(
+                    step,
+                    left,
+                    "the final source fixture is missing the join key column",
+                )
+            right_dtype = str(normalized[step.on].dtype)
+            try:
+                states = _join_domain_states(
+                    left[step.on], normalized[step.on], step.on
+                )
+            except (TypeError, ValueError) as exc:
+                raise join_failure(
+                    step,
+                    left,
+                    "the post-reader key domains are not merge-compatible",
+                    right_dtype,
+                ) from exc
+            missing = _required_join_domain_states(step.how) - states
+            if missing:
+                labels = ", ".join(sorted(missing))
+                raise join_failure(
+                    step,
+                    left,
+                    f"the post-reader fixture is missing required {labels} key "
+                    "coverage",
+                    right_dtype,
+                )
+            return normalized
+
+        def build_join_source(
+            step: Any,
+            left: pd.DataFrame,
+            existing: pd.DataFrame | None,
+        ) -> pd.DataFrame:
+            """Materialize one key while preserving the complete right fixture."""
+            del existing
+            assert step.source is not None and step.on is not None
+            assert step.how is not None
+            identity = SourceConfig(
+                type="csv", path=step.source
+            ).physical_path_identity()
+            source = source_by_identity[identity]
+            raw = raw_secondary[identity]
+            if step.on not in left.columns:
+                raise KeyError(f"join primary is missing mock key column: {step.on}")
+            try:
+                raw[step.on] = _join_mock_values(
+                    left[step.on], row_count, step.how
+                )
+                normalized = _normalize_source(raw, source)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise join_failure(step, left, str(exc)) from exc
+            return validate_join_source(step, left, normalized)
+
+        try:
+            if not join_step_indices:
+                runtime_secondary = {
+                    identity: _normalize_source(raw, source_by_identity[identity])
+                    for identity, raw in raw_secondary.items()
+                }
+                expected = _apply_transforms(
+                    runtime_primary,
+                    spec,
+                    secondary_sources=runtime_secondary,
+                    plugin_directory=plugin_directory,
+                    plugin_registry=plugin_registry,
+                    stop_before_plugins=_stop_before_plugins,
+                )
+            elif planning_spec is None:
+                expected = _apply_transforms(
+                    runtime_primary,
+                    spec,
+                    secondary_sources={},
+                    plugin_directory=plugin_directory,
+                    plugin_registry=plugin_registry,
+                    join_mock_builder=build_join_source,
+                    stop_before_plugins=_stop_before_plugins,
+                )
+                runtime_secondary = {
+                    identity: _normalize_source(raw, source_by_identity[identity])
+                    for identity, raw in raw_secondary.items()
+                }
+            else:
+                last_planning_error: ValueError | None = None
+                maximum_passes = max(2, len(join_step_indices) + 1)
+                for _ in range(maximum_passes):
+                    # Re-plan only through the final join so plugins are reserved for
+                    # the single actual-oracle execution below.
+                    _apply_transforms(
+                        runtime_primary,
+                        planning_spec,
+                        secondary_sources={},
+                        join_mock_builder=build_join_source,
+                    )
+                    runtime_secondary = {
+                        identity: _normalize_source(raw, source_by_identity[identity])
+                        for identity, raw in raw_secondary.items()
+                    }
+
+                    def validate_final_join_source(
+                        step: Any,
+                        left: pd.DataFrame,
+                        existing: pd.DataFrame | None,
+                    ) -> pd.DataFrame:
+                        """Validate against the exact fixed fixture used at runtime."""
+                        del existing
+                        assert step.source is not None
+                        identity = SourceConfig(
+                            type="csv", path=step.source
+                        ).physical_path_identity()
+                        return validate_join_source(
+                            step, left, runtime_secondary[identity]
+                        )
+
+                    try:
+                        _apply_transforms(
+                            runtime_primary,
+                            planning_spec,
+                            secondary_sources=runtime_secondary.copy(),
+                            join_mock_builder=validate_final_join_source,
+                        )
+                    except ValueError as exc:
+                        last_planning_error = exc
+                        continue
+
+                    expected = _apply_transforms(
+                        runtime_primary,
+                        spec,
+                        secondary_sources=runtime_secondary.copy(),
+                        plugin_directory=plugin_directory,
+                        plugin_registry=plugin_registry,
+                        join_mock_builder=validate_final_join_source,
+                        stop_before_plugins=_stop_before_plugins,
+                    )
+                    break
+                else:
+                    assert last_planning_error is not None
+                    raise last_planning_error
+        except _MockQualityError as exc:
+            last_quality_error = exc
+            continue
+
+        source_frames = [
+            primary,
+            *(
+                raw_secondary[source.physical_path_identity()]
+                for source in spec.sources[1:]
+            ),
+        ]
+        source_results = tuple(
+            SourceMockData(
+                config=source,
+                dataframe=frame,
+                artifact_name=(f"mock_input_{index}{_FORMAT_EXTENSIONS[source.type]}"),
+            )
+            for index, (source, frame) in enumerate(
+                zip(spec.sources, source_frames), start=1
+            )
+        )
+        return MultiSourceMockResult(source_results, expected)
+    raise ValueError(
+        "Cannot generate deterministic multi-source mock data satisfying all "
+        "quality checks"
+    ) from last_quality_error
+
+
+def generate_multi_source_preview_mock_data(
+    spec: PipelineSpec,
+    *,
+    plugin_directory: str | Path | None = None,
+    plugin_registry: dict[str, TransformPlugin] | None = None,
+) -> tuple[SourceMockData, ...]:
+    """Create deterministic multi-source preview inputs without running plugins."""
+    result = generate_multi_source_mock_data(
+        spec,
+        plugin_directory=plugin_directory,
+        plugin_registry=plugin_registry,
+        _stop_before_plugins=True,
+    )
+    return result.sources
+
+
+def artifact_names_for_spec(spec: PipelineSpec) -> dict[str, Any]:
+    """Return deterministic extension-matched verification artifact names."""
+    if not isinstance(spec, PipelineSpec):
+        raise TypeError("spec must be a validated PipelineSpec instance")
     sink_extension = _FORMAT_EXTENSIONS[spec.sink.type]
+    if spec.source is not None:
+        source_extension = _FORMAT_EXTENSIONS[spec.source.type]
+        return {
+            "mock_input": "mock_input" + source_extension,
+            "mock_expected": "mock_expected" + sink_extension,
+            "mock_output": "mock_output" + sink_extension,
+            "test": "test_pipeline.py",
+        }
+    assert spec.sources is not None
+    inputs = [
+        f"mock_input_{index}{_FORMAT_EXTENSIONS[source.type]}"
+        for index, source in enumerate(spec.sources, start=1)
+    ]
     return {
-        "mock_input": "mock_input" + source_extension,
+        "mock_inputs": inputs,
         "mock_expected": "mock_expected" + sink_extension,
         "mock_output": "mock_output" + sink_extension,
         "test": "test_pipeline.py",
@@ -887,17 +1522,18 @@ class PipelineTestGenerator:
         *,
         pipeline_path: str | Path = "generated_pipeline.py",
         mock_input_path: str | Path | None = None,
+        mock_input_paths: list[str | Path] | None = None,
         expected_path: str | Path | None = None,
         actual_output_path: str | Path | None = None,
+        plugin_directory: str | Path | None = None,
     ) -> str:
         """Render deterministic pytest source using relative artifact paths."""
         if not isinstance(spec, PipelineSpec):
             raise TypeError("spec must be a validated PipelineSpec instance")
         names = artifact_names_for_spec(spec)
-        paths = {
-            "pipeline_path": _relative_artifact_name(pipeline_path, label="pipeline_path"),
-            "mock_input_path": _relative_artifact_name(
-                mock_input_path or names["mock_input"], label="mock_input_path"
+        paths: dict[str, Any] = {
+            "pipeline_path": _relative_artifact_name(
+                pipeline_path, label="pipeline_path"
             ),
             "expected_path": _relative_artifact_name(
                 expected_path or names["mock_expected"], label="expected_path"
@@ -905,7 +1541,26 @@ class PipelineTestGenerator:
             "actual_output_path": _relative_artifact_name(
                 actual_output_path or names["mock_output"], label="actual_output_path"
             ),
+            "plugin_directory": None
+            if plugin_directory is None
+            else str(plugin_directory),
         }
+        if spec.source is not None:
+            paths["mock_input_path"] = _relative_artifact_name(
+                mock_input_path or names["mock_input"], label="mock_input_path"
+            )
+            paths["mock_input_paths"] = None
+        else:
+            selected_inputs = mock_input_paths or names["mock_inputs"]
+            assert isinstance(selected_inputs, list)
+            paths["mock_input_path"] = None
+            paths["mock_input_paths"] = [
+                _relative_artifact_name(path, label="mock_input_paths")
+                for path in selected_inputs
+            ]
+            assert spec.sources is not None
+            if len(paths["mock_input_paths"]) != len(spec.sources):
+                raise ValueError("mock_input_paths must contain one path per source")
         return self._template.render(spec=spec, **paths)
 
     def generate_file(

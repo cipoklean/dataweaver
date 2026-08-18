@@ -1,7 +1,10 @@
 """Generated pytest verification for a DataWeaver pipeline."""
 
 from contextlib import closing
+{% if spec.sources is not none %}import json
+{% endif %}import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -10,13 +13,19 @@ import pandas as pd
 
 
 PIPELINE_SCRIPT = Path({{ pipeline_path | py_repr }})
-MOCK_INPUT = Path({{ mock_input_path | py_repr }})
-MOCK_EXPECTED = Path({{ expected_path | py_repr }})
+{% if spec.source is not none %}MOCK_INPUT = Path({{ mock_input_path | py_repr }})
+{% else %}MOCK_INPUTS = [{% for path in mock_input_paths %}Path({{ path | py_repr }}){% if not loop.last %}, {% endif %}{% endfor %}]
+CONFIGURED_SOURCE_PATHS = {{ spec.sources | map(attribute="path") | list | py_repr }}
+{% endif %}MOCK_EXPECTED = Path({{ expected_path | py_repr }})
 GENERATED_OUTPUT = Path({{ actual_output_path | py_repr }})
+{% if spec.transforms | selectattr("type", "equalto", "plugin") | list | length %}PLUGIN_DIRECTORY = {{ plugin_directory | py_repr }}
+{% endif %}
+_CLEANUP_TIMEOUT = 10.0
 
 _SUBPROCESS_RUNNER = r"""
 import importlib.util
-from pathlib import Path
+{% if spec.sources is not none %}import json
+{% endif %}from pathlib import Path
 import sys
 
 pipeline_path = Path(sys.argv[1])
@@ -28,24 +37,131 @@ if module_spec is None or module_spec.loader is None:
     raise RuntimeError(f"Could not load generated pipeline: {pipeline_path}")
 pipeline = importlib.util.module_from_spec(module_spec)
 module_spec.loader.exec_module(pipeline)
-pipeline.SOURCE_PATH = sys.argv[2]
+{% if spec.source is not none %}pipeline.SOURCE_PATH = sys.argv[2]
 pipeline.SINK_PATH = sys.argv[3]
-raise SystemExit(pipeline.run_pipeline())
+{% if spec.transforms | selectattr("type", "equalto", "plugin") | list | length %}if sys.argv[4]:
+    pipeline.PLUGIN_DIRECTORY = sys.argv[4]
+{% endif %}{% else %}pipeline.SOURCE_PATH_OVERRIDES = json.loads(sys.argv[2])
+pipeline.SINK_PATH = sys.argv[3]
+{% if spec.transforms | selectattr("type", "equalto", "plugin") | list | length %}if sys.argv[4]:
+    pipeline.PLUGIN_DIRECTORY = sys.argv[4]
+{% endif %}{% endif %}raise SystemExit(pipeline.run_pipeline())
 """
+
+
+class _ProcessTreeCleanupError(RuntimeError):
+    """Report that a timed-out generated pipeline was not safely contained."""
+
+
+def _kill_and_reap_direct_process(process: subprocess.Popen[str]) -> None:
+    """Terminate and reap the direct generated-pipeline process with a bound."""
+    try:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=_CLEANUP_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise _ProcessTreeCleanupError(
+            "Could not terminate and reap the direct generated-pipeline process."
+        ) from error
+    if process.poll() is None:
+        raise _ProcessTreeCleanupError(
+            "Generated-pipeline process remained alive after bounded cleanup."
+        )
+
+
+def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
+    """Terminate a generated pipeline tree and confirm its direct process exited."""
+    if os.name == "nt":
+        try:
+            completed = subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                check=False,
+                capture_output=True,
+                timeout=_CLEANUP_TIMEOUT,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            _kill_and_reap_direct_process(process)
+            raise _ProcessTreeCleanupError(
+                "Windows process-tree cleanup failed; descendant cleanup could not "
+                "be confirmed."
+            ) from error
+        if completed.returncode != 0:
+            _kill_and_reap_direct_process(process)
+            raise _ProcessTreeCleanupError(
+                "Windows process-tree cleanup returned a nonzero status; descendant "
+                "cleanup could not be confirmed."
+            )
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            if process.poll() is None:
+                _kill_and_reap_direct_process(process)
+                raise _ProcessTreeCleanupError(
+                    "POSIX process group was not found; descendant cleanup could not "
+                    "be confirmed."
+                )
+        except OSError as error:
+            _kill_and_reap_direct_process(process)
+            raise _ProcessTreeCleanupError(
+                "POSIX process-group cleanup failed; descendant cleanup could not be "
+                "confirmed."
+            ) from error
+    try:
+        process.wait(timeout=_CLEANUP_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as error:
+        _kill_and_reap_direct_process(process)
+        raise _ProcessTreeCleanupError(
+            "Process-tree cleanup did not confirm direct-process reaping."
+        ) from error
+
+
+def _run_pipeline_process(
+    command: list[str],
+    *,
+    timeout: float | None,
+) -> subprocess.CompletedProcess[str]:
+    """Run the generated pipeline in its own process group with bounded cleanup."""
+    popen_options: dict[str, object] = {
+        "cwd": Path.cwd(),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name == "nt":
+        popen_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_options["start_new_session"] = True
+    process = subprocess.Popen(command, **popen_options)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        try:
+            _terminate_process_tree(process)
+            try:
+                stdout, stderr = process.communicate(timeout=_CLEANUP_TIMEOUT)
+            except (OSError, subprocess.SubprocessError) as cleanup_error:
+                raise _ProcessTreeCleanupError(
+                    "Generated-pipeline output pipes remained open after tree cleanup."
+                ) from cleanup_error
+        except _ProcessTreeCleanupError as cleanup_error:
+            raise cleanup_error from error
+        raise subprocess.TimeoutExpired(
+            process.args,
+            timeout,
+            output=stdout if stdout is not None else error.output,
+            stderr=stderr if stderr is not None else error.stderr,
+        ) from error
+    return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
 
 def _read_sink(path: Path) -> pd.DataFrame:
     """Read one generated sink artifact using the runtime's format settings."""
-{% if spec.sink.type == "csv" %}
-    return pd.read_csv(path)
-{% elif spec.sink.type == "excel" %}
-    return pd.read_excel(path, sheet_name={{ spec.sink.sheet_name | py_repr }})
-{% elif spec.sink.type == "json" %}
-    return pd.read_json(path, orient={{ spec.sink.orientation | py_repr }})
-{% elif spec.sink.type == "parquet" %}
-    return pd.read_parquet(path)
-{% elif spec.sink.type == "sqlite" %}
-    with closing(sqlite3.connect(path)) as connection:
+{% if spec.sink.type == "csv" %}    return pd.read_csv(path)
+{% elif spec.sink.type == "excel" %}    return pd.read_excel(path, sheet_name={{ spec.sink.sheet_name | py_repr }})
+{% elif spec.sink.type == "json" %}    return pd.read_json(path, orient={{ spec.sink.orientation | py_repr }})
+{% elif spec.sink.type == "parquet" %}    return pd.read_parquet(path)
+{% elif spec.sink.type == "sqlite" %}    with closing(sqlite3.connect(path)) as connection:
         table = '"' + {{ spec.sink.table | py_repr }}.replace('"', '""') + '"'
         return pd.read_sql_query(f"SELECT * FROM {table}", connection)
 {% endif %}
@@ -53,29 +169,42 @@ def _read_sink(path: Path) -> pd.DataFrame:
 
 def test_pipeline_execution() -> None:
     """Run the generated pipeline and compare its serialized output exactly."""
-    assert PIPELINE_SCRIPT.is_file(), f"Missing pipeline script: {PIPELINE_SCRIPT}"
-    assert MOCK_INPUT.is_file(), f"Missing mock input: {MOCK_INPUT}"
-    assert MOCK_EXPECTED.is_file(), f"Missing expected output: {MOCK_EXPECTED}"
     GENERATED_OUTPUT.unlink(missing_ok=True)
+    try:
+        assert PIPELINE_SCRIPT.is_file(), f"Missing pipeline script: {PIPELINE_SCRIPT}"
+{% if spec.source is not none %}        assert MOCK_INPUT.is_file(), f"Missing mock input: {MOCK_INPUT}"
+{% else %}        for mock_input in MOCK_INPUTS:
+            assert mock_input.is_file(), f"Missing mock input: {mock_input}"
+{% endif %}        assert MOCK_EXPECTED.is_file(), f"Missing expected output: {MOCK_EXPECTED}"
 
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            _SUBPROCESS_RUNNER,
-            str(PIPELINE_SCRIPT),
-            str(MOCK_INPUT),
-            str(GENERATED_OUTPUT),
-        ],
-        cwd=Path.cwd(),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+{% if spec.source is not none %}        source_argument = str(MOCK_INPUT)
+{% else %}        source_argument = json.dumps(
+            {
+                configured: str(mock_input)
+                for configured, mock_input in zip(CONFIGURED_SOURCE_PATHS, MOCK_INPUTS)
+            }
+        )
+{% endif %}        completed = _run_pipeline_process(
+            [
+                sys.executable,
+                "-c",
+                _SUBPROCESS_RUNNER,
+                str(PIPELINE_SCRIPT),
+                source_argument,
+                str(GENERATED_OUTPUT),
+{% if spec.transforms | selectattr("type", "equalto", "plugin") | list | length %}                "" if PLUGIN_DIRECTORY is None else str(PLUGIN_DIRECTORY),
+{% endif %}            ],
+            timeout=(
+                float(os.environ["DATAWEAVER_GENERATED_TEST_TIMEOUT"])
+                if "DATAWEAVER_GENERATED_TEST_TIMEOUT" in os.environ
+                else None
+            ),
+        )
 
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert GENERATED_OUTPUT.is_file(), "Pipeline did not create its output artifact"
-    actual = _read_sink(GENERATED_OUTPUT)
-    expected = _read_sink(MOCK_EXPECTED)
-    pd.testing.assert_frame_equal(actual, expected)
-    GENERATED_OUTPUT.unlink()
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert GENERATED_OUTPUT.is_file(), "Pipeline did not create its output artifact"
+        actual = _read_sink(GENERATED_OUTPUT)
+        expected = _read_sink(MOCK_EXPECTED)
+        pd.testing.assert_frame_equal(actual, expected)
+    finally:
+        GENERATED_OUTPUT.unlink(missing_ok=True)

@@ -1,0 +1,16 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Pytest after project file creation",
+      "trigger": "PostFileCreate",
+      "description": "Run the complete cache-free DataWeaver test suite whenever a relevant project file is created.",
+      "matcher": "^(?:(?:dataweaver|tests)[\\\\/].*|pyproject\\.toml|README\\.md)$",
+      "action": {
+        "type": "command",
+        "command": ".venv\\Scripts\\python.exe -B -m pytest -q -p no:cacheprovider",
+        "timeout": 300
+      }
+    }
+  ]
+}

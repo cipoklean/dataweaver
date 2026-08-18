@@ -1,0 +1,15 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Document newly added public definitions",
+      "trigger": "PostFileSave",
+      "description": "Add concise PEP 257 docstrings to newly added public definitions in changed production Python modules.",
+      "matcher": "^dataweaver[\\\\/].*\\.py$",
+      "action": {
+        "type": "agent",
+        "prompt": "Inspect only the triggering production Python file and its current working-tree diff. Treat a module-level function or class method as public when its name does not start with an underscore. Identify only public definitions newly added in the current diff. For each qualifying definition lacking a first-statement string-literal docstring, add a concise PEP 257 docstring based only on verified implementation and type hints. Preserve signatures, decorators, typing, behavior, existing docstrings, and unrelated formatting. Do not alter pre-existing undocumented functions. Modify no other file and make at most one edit. If nothing qualifies or all new public definitions are documented, do not write. If retriggered after its own edit, stop without writing once complete."
+      }
+    }
+  ]
+}

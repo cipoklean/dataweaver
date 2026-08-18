@@ -581,3 +581,54 @@ def test_parser_accepts_mocked_extended_option_responses(
 
     assert spec.transforms[0].model_dump(exclude_none=True) == transform
     assert len(client.calls) == 1
+
+
+
+def test_parser_prompt_and_mocked_response_cover_phase_two_three_contracts() -> None:
+    data = {
+        "name": "joined_masked_plugin",
+        "sources": [
+            {"type": "csv", "path": "customers.csv"},
+            {"type": "json", "path": "profiles.json", "orientation": "records"},
+        ],
+        "transforms": [
+            {"type": "join", "source": "profiles.json", "on": "id", "how": "left"},
+            {"type": "mask_pii", "columns": ["email"], "strategy": "hash"},
+            {"type": "plugin", "name": "score_rows", "params": {"weights": [1, 2.5]}},
+        ],
+        "sink": {"type": "parquet", "path": "output.parquet"},
+    }
+    client = SequenceClient([valid_response(data)])
+    parser = SpecParser(client=client)
+
+    spec = parser.parse("Join profiles, mask email, and run the scoring plugin.")
+    system = client.calls[0]["messages"][0]["content"]
+
+    assert spec.sources is not None
+    assert [step.type for step in spec.transforms] == ["join", "mask_pii", "plugin"]
+    assert "exactly one source mode" in system
+    assert "inner, left, right, or outer" in system
+    assert "^[a-z][a-z0-9_]*$" in system
+    assert "partial, full, or hash" in system
+
+
+def test_parser_retries_malformed_join_against_primary_then_accepts_secondary() -> None:
+    invalid = {
+        "name": "invalid_join",
+        "sources": [
+            {"type": "csv", "path": "primary.csv"},
+            {"type": "csv", "path": "secondary.csv"},
+        ],
+        "transforms": [
+            {"type": "join", "source": "primary.csv", "on": "id", "how": "left"}
+        ],
+        "sink": {"type": "csv", "path": "output.csv"},
+    }
+    valid = deepcopy(invalid)
+    valid["transforms"][0]["source"] = "secondary.csv"
+    client = SequenceClient([valid_response(invalid), valid_response(valid)])
+
+    spec = SpecParser(client=client).parse("Join the two configured sources.")
+
+    assert spec.transforms[0].source == "secondary.csv"
+    assert "primary source" in client.calls[1]["messages"][-1]["content"]
