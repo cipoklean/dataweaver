@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -79,6 +80,88 @@ def load_package_css() -> str:
         resources.files("dataweaver.dashboard")
         .joinpath("styles.css")
         .read_text(encoding="utf-8")
+    )
+
+
+def clipboard_button_html(code: str) -> str:
+    """Build a self-contained clipboard control without embedding raw code."""
+    if not isinstance(code, str):
+        raise TypeError("code must be a string")
+    encoded_code = base64.b64encode(code.encode("utf-8")).decode("ascii")
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  body {{ margin: 0; font-family: system-ui, sans-serif; }}
+  button {{
+    min-height: 42px; padding: 0.55rem 0.9rem; border: 1px solid #2563eb;
+    border-radius: 0.5rem; background: #ffffff; color: #1d4ed8;
+    font: inherit; font-weight: 650; cursor: pointer;
+  }}
+  button:hover {{ background: #eff6ff; }}
+  button:focus-visible {{ outline: 3px solid #f59e0b; outline-offset: 2px; }}
+  [aria-live] {{ margin-left: 0.6rem; color: #334155; font-size: 0.9rem; }}
+</style>
+</head>
+<body>
+<button id="dataweaver-copy" type="button">Copy generated Python</button>
+<span id="dataweaver-copy-status" role="status" aria-live="polite"></span>
+<script>
+(() => {{
+  const button = document.getElementById("dataweaver-copy");
+  const status = document.getElementById("dataweaver-copy-status");
+  const encoded = "{encoded_code}";
+  const bytes = Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
+  const code = new TextDecoder("utf-8").decode(bytes);
+  const fallbackCopy = () => {{
+    const field = document.createElement("textarea");
+    field.value = code;
+    field.setAttribute("readonly", "");
+    field.style.position = "fixed";
+    field.style.opacity = "0";
+    document.body.appendChild(field);
+    field.select();
+    const copied = document.execCommand("copy");
+    document.body.removeChild(field);
+    if (!copied) throw new Error("copy failed");
+  }};
+  button.addEventListener("click", async () => {{
+    try {{
+      if (navigator.clipboard && window.isSecureContext) {{
+        await navigator.clipboard.writeText(code);
+      }} else {{
+        fallbackCopy();
+      }}
+      status.textContent = "Copied to clipboard.";
+    }} catch (error) {{
+      try {{
+        fallbackCopy();
+        status.textContent = "Copied to clipboard.";
+      }} catch (fallbackError) {{
+        status.textContent = "Copy failed. Use the code panel below.";
+      }}
+    }}
+  }});
+}})();
+</script>
+</body>
+</html>"""
+
+
+def render_clipboard_button(
+    code: str,
+    *,
+    html_renderer: Callable[..., Any] | None = None,
+) -> Any:
+    """Render the generated-code clipboard control through Streamlit HTML."""
+    if html_renderer is None:
+        from streamlit.components.v1 import html as html_renderer
+
+    return html_renderer(
+        clipboard_button_html(code),
+        height=54,
+        scrolling=False,
     )
 
 
@@ -174,7 +257,7 @@ def escape_dot_label(value: object) -> str:
 
 
 def pipeline_graph_dot(spec: PipelineSpec) -> str:
-    """Build deterministic DOT for primary flow and normalized secondary joins."""
+    """Build deterministic, high-contrast DOT for the complete pipeline flow."""
     if not isinstance(spec, PipelineSpec):
         raise TypeError("spec must be a validated PipelineSpec instance")
 
@@ -182,18 +265,28 @@ def pipeline_graph_dot(spec: PipelineSpec) -> str:
     lines = [
         "digraph dataweaver {",
         '  rankdir="LR";',
-        '  graph [bgcolor="transparent"];',
-        '  node [shape="box", style="rounded"];',
+        '  graph [bgcolor="#F8FAFC", pad="0.35", nodesep="0.45", ranksep="0.75"];',
+        '  node [shape="box", style="rounded,filled", fontname="Arial", fontsize="11", fontcolor="#0F172A", color="#475569", fillcolor="#FFFFFF", penwidth="1.5", margin="0.18,0.12"];',
+        '  edge [color="#475569", penwidth="1.5", arrowsize="0.75"];',
     ]
     for index, source in enumerate(sources):
         role = "Primary source" if index == 0 else f"Source {index + 1}"
         label = escape_dot_label(f"{role}\n{source.type}\n{source.path}")
-        lines.append(f'  source_{index} [label="{label}"];')
+        lines.append(
+            f'  source_{index} [label="{label}", fillcolor="#DBEAFE", '
+            'color="#1D4ED8", penwidth="1.7"];'
+        )
     for index, step in enumerate(spec.transforms):
         label = escape_dot_label(_transform_label(index + 1, step))
-        lines.append(f'  transform_{index} [label="{label}"];')
+        lines.append(
+            f'  transform_{index} [label="{label}", fillcolor="#FFFFFF", '
+            'color="#475569"];'
+        )
     sink_label = escape_dot_label(f"Sink\n{spec.sink.type}\n{spec.sink.path}")
-    lines.append(f'  sink_0 [label="{sink_label}"];')
+    lines.append(
+        f'  sink_0 [label="{sink_label}", fillcolor="#DCFCE7", '
+        'color="#15803D", penwidth="1.7"];'
+    )
 
     previous = "source_0"
     for index in range(len(spec.transforms)):
@@ -445,9 +538,11 @@ __all__ = [
     "bounded_audit_history",
     "bounded_dataframe",
     "bounded_version_history",
+    "clipboard_button_html",
     "escape_dot_label",
     "load_package_css",
     "pipeline_graph_dot",
+    "render_clipboard_button",
     "run_generated_verification",
     "sanitize_text",
 ]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib
 import json
 import subprocess
@@ -471,60 +472,123 @@ def test_dashboard_typer_command_surfaces_launch_error(
 
 
 class FakeStreamlit:
-    """Small Streamlit test double for app composition error paths."""
+    """Small event-recording Streamlit test double for app composition."""
 
-    def __init__(self, text: str, *, generate: bool = True) -> None:
+    def __init__(
+        self,
+        text: str,
+        *,
+        generate: bool = True,
+        button_responses: dict[str, bool] | None = None,
+    ) -> None:
         self.session_state: dict[str, Any] = {}
         self.text = text
         self.generate = generate
+        self.button_responses = button_responses or {}
+        self.events: list[tuple[str, Any]] = []
         self.errors: list[str] = []
         self.warnings: list[str] = []
         self.successes: list[str] = []
         self.tables: list[pd.DataFrame] = []
         self.code_blocks: list[str] = []
         self.graphs: list[str] = []
+        self.buttons: list[dict[str, Any]] = []
+        self.metrics: list[dict[str, Any]] = []
+        self.downloads: list[dict[str, Any]] = []
+        self.expanders: list[tuple[str, bool]] = []
+        self.spinners: list[str] = []
+
+    def __enter__(self) -> FakeStreamlit:
+        return self
+
+    def __exit__(self, *args: Any) -> bool:
+        return False
 
     def set_page_config(self, **kwargs: Any) -> None:
-        pass
+        self.events.append(("page_config", kwargs))
 
-    def markdown(self, *args: Any, **kwargs: Any) -> None:
-        pass
+    def markdown(self, value: object, *args: Any, **kwargs: Any) -> None:
+        self.events.append(("markdown", str(value)))
 
-    def title(self, *args: Any, **kwargs: Any) -> None:
-        pass
+    def title(self, value: object, *args: Any, **kwargs: Any) -> None:
+        self.events.append(("title", str(value)))
 
-    def caption(self, *args: Any, **kwargs: Any) -> None:
-        pass
+    def caption(self, value: object, *args: Any, **kwargs: Any) -> None:
+        self.events.append(("caption", str(value)))
 
-    def text_area(self, *args: Any, **kwargs: Any) -> str:
+    def text_area(self, label: str, *args: Any, **kwargs: Any) -> str:
+        self.events.append(("text_area", label))
         return self.text
 
-    def button(self, *args: Any, **kwargs: Any) -> bool:
-        return self.generate
+    def button(self, label: str, *args: Any, **kwargs: Any) -> bool:
+        record = {"label": label, **kwargs}
+        self.buttons.append(record)
+        self.events.append(("button", record))
+        return self.button_responses.get(label, self.generate)
 
-    def subheader(self, *args: Any, **kwargs: Any) -> None:
-        pass
+    def subheader(self, value: object, *args: Any, **kwargs: Any) -> None:
+        self.events.append(("subheader", str(value)))
 
     def code(self, value: object, *args: Any, **kwargs: Any) -> None:
-        self.code_blocks.append(str(value))
+        rendered = str(value)
+        self.code_blocks.append(rendered)
+        self.events.append(("code", rendered))
 
     def graphviz_chart(self, value: object, *args: Any, **kwargs: Any) -> None:
-        self.graphs.append(str(value))
+        rendered = str(value)
+        self.graphs.append(rendered)
+        self.events.append(("graph", rendered))
 
     def error(self, message: str) -> None:
         self.errors.append(message)
+        self.events.append(("error", message))
 
     def warning(self, message: str) -> None:
         self.warnings.append(message)
+        self.events.append(("warning", message))
 
     def success(self, message: str) -> None:
         self.successes.append(message)
+        self.events.append(("success", message))
 
-    def info(self, *args: Any, **kwargs: Any) -> None:
-        pass
+    def info(self, message: str, *args: Any, **kwargs: Any) -> None:
+        self.events.append(("info", message))
 
     def dataframe(self, dataframe: pd.DataFrame, **kwargs: Any) -> None:
         self.tables.append(dataframe)
+        self.events.append(("dataframe", dataframe))
+
+    def columns(self, spec: int | list[Any], **kwargs: Any) -> list[FakeStreamlit]:
+        count = spec if isinstance(spec, int) else len(spec)
+        self.events.append(("columns", count))
+        return [self for _ in range(count)]
+
+    def metric(
+        self,
+        label: str,
+        value: object,
+        delta: object | None = None,
+        **kwargs: Any,
+    ) -> None:
+        record = {"label": label, "value": value, "delta": delta, **kwargs}
+        self.metrics.append(record)
+        self.events.append(("metric", record))
+
+    def download_button(self, label: str, **kwargs: Any) -> bool:
+        record = {"label": label, **kwargs}
+        self.downloads.append(record)
+        self.events.append(("download", record))
+        return False
+
+    def expander(self, label: str, *, expanded: bool = False) -> FakeStreamlit:
+        self.expanders.append((label, expanded))
+        self.events.append(("expander", label))
+        return self
+
+    def spinner(self, text: str) -> FakeStreamlit:
+        self.spinners.append(text)
+        self.events.append(("spinner", text))
+        return self
 
 
 class EmptyVersionStore:
@@ -912,3 +976,144 @@ def test_app_revalidates_custom_runner_result_before_audit_or_success_render() -
     assert st.successes == []
     assert "Verification runner failed." in st.code_blocks
     assert any("could not be prepared or run" in message for message in st.errors)
+
+
+
+def test_clipboard_control_round_trips_code_without_raw_script_injection() -> None:
+    """Encode generated code and expose accessible browser-copy behavior only."""
+    code = 'print("safe")\n"; window.injected = true; //\nπ'
+
+    rendered = components.clipboard_button_html(code)
+    encoded = rendered.split('const encoded = "', 1)[1].split('"', 1)[0]
+
+    assert base64.b64decode(encoded).decode("utf-8") == code
+    assert code not in rendered
+    assert "window.injected" not in rendered
+    assert "navigator.clipboard.writeText(code)" in rendered
+    assert 'document.execCommand("copy")' in rendered
+    assert 'aria-live="polite"' in rendered
+    assert "focus-visible" in rendered
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    result = components.render_clipboard_button(
+        code,
+        html_renderer=lambda source, **kwargs: calls.append((source, kwargs))
+        or "rendered",
+    )
+    assert result == "rendered"
+    assert calls == [(rendered, {"height": 54, "scrolling": False})]
+
+
+def test_pipeline_graph_uses_theme_independent_high_contrast_palette() -> None:
+    """Keep the DAG readable even when Streamlit runs with a dark theme."""
+    dot = components.pipeline_graph_dot(legacy_spec())
+
+    assert 'bgcolor="#F8FAFC"' in dot
+    assert 'style="rounded,filled"' in dot
+    assert 'fontcolor="#0F172A"' in dot
+    assert 'edge [color="#475569"' in dot
+    assert 'fillcolor="#DBEAFE"' in dot
+    assert 'fillcolor="#FFFFFF"' in dot
+    assert 'fillcolor="#DCFCE7"' in dot
+    assert 'bgcolor="transparent"' not in dot
+
+
+def test_dashboard_styles_include_scrollable_graph_and_mobile_layout() -> None:
+    css = components.load_package_css()
+
+    assert 'background: #f8fafc' in css
+    assert "overflow-x: auto" in css
+    assert "@media (max-width: 768px)" in css
+    assert ".dw-workflow" in css
+    assert "grid-template-columns: 1fr" in css
+
+
+def test_judge_dashboard_prioritizes_value_graph_code_and_export() -> None:
+    """Render the product proof before collapsed verification and histories."""
+    from dataweaver.dashboard.app import main
+
+    generated_code = 'print("generated pipeline")\n'
+
+    class Parser:
+        def parse(self, text: str) -> PipelineSpec:
+            return legacy_spec()
+
+    class Generator:
+        def generate_code(self, spec: PipelineSpec) -> str:
+            return generated_code
+
+    copied_payloads: list[str] = []
+    st = FakeStreamlit("Read customers.csv and save active adults.")
+    main(
+        st_module=st,
+        parser_factory=Parser,
+        generator_factory=Generator,
+        verification_runner=lambda spec: VerificationResult(
+            "success", 0, "", "", 9, "1 passed"
+        ),
+        version_store_factory=EmptyVersionStore,
+        audit_logger_factory=EmptyAuditLogger,
+        clipboard_renderer=copied_payloads.append,
+    )
+
+    hero_index = next(
+        index
+        for index, (kind, value) in enumerate(st.events)
+        if kind == "markdown" and '<section class="dw-hero"' in value
+    )
+    input_index = next(
+        index for index, (kind, _) in enumerate(st.events) if kind == "text_area"
+    )
+    assert hero_index < input_index
+    hero_markup = st.events[hero_index][1]
+    assert "Turn plain English into tested Python ETL" in hero_markup
+    assert "1 · Describe" in hero_markup
+    assert "2 · Generate" in hero_markup
+    assert "3 · Verify &amp; export" in hero_markup
+
+    assert st.buttons == [
+        {
+            "label": "Generate Pipeline",
+            "type": "primary",
+            "use_container_width": True,
+        }
+    ]
+    assert st.spinners == ["Building and verifying your pipeline…"]
+    assert [(metric["label"], metric["value"]) for metric in st.metrics] == [
+        ("Input sources", 1),
+        ("Transform steps", 1),
+        ("Output format", "CSV"),
+        ("Verification", "Passed"),
+    ]
+    assert st.metrics[-1]["delta"] == "9 output rows checked"
+
+    assert copied_payloads == [generated_code]
+    assert len(st.downloads) == 1
+    assert st.downloads[0] == {
+        "label": "Download generated_pipeline.py",
+        "data": generated_code,
+        "file_name": "generated_pipeline.py",
+        "mime": "text/x-python",
+        "use_container_width": True,
+    }
+
+    subheaders = [value for kind, value in st.events if kind == "subheader"]
+    assert subheaders == [
+        "Describe your pipeline",
+        "Pipeline Overview",
+        "Pipeline DAG",
+        "Generated Python",
+        "Verification",
+    ]
+    generated_code_index = next(
+        index
+        for index, event in enumerate(st.events)
+        if event == ("code", generated_code)
+    )
+    verification_index = st.events.index(("subheader", "Verification"))
+    history_index = st.events.index(("expander", "Version & execution history"))
+    assert generated_code_index < verification_index < history_index
+    assert st.expanders == [
+        ("Verification details", False),
+        ("Version & execution history", False),
+    ]
