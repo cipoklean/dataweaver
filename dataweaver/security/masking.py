@@ -23,7 +23,7 @@ def _is_null(value: object) -> bool:
         if hasattr(marker, "__len__"):
             return False
         return bool(marker)
-    except (TypeError, ValueError):
+    except Exception:
         return False
 
 
@@ -66,11 +66,14 @@ class DataMasker:
         def mask_value(value: object) -> object:
             if _is_null(value):
                 return value
-            if strategy == "full":
+            try:
+                if strategy == "full":
+                    return FULL_MASK
+                if strategy == "hash":
+                    return hashlib.sha256(str(value).encode("utf-8")).hexdigest()
+                return _partial_mask(value)
+            except Exception:
                 return FULL_MASK
-            if strategy == "hash":
-                return hashlib.sha256(str(value).encode("utf-8")).hexdigest()
-            return _partial_mask(value)
 
         masked[column] = pd.Series(
             [mask_value(value) for value in masked[column]],

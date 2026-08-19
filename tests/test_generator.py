@@ -15,7 +15,7 @@ import pytest
 
 from dataweaver.engine import CodeGenerator
 from dataweaver.schemas import PipelineSpec
-from dataweaver.utils import write_dataframe_fixture
+from dataweaver.utils import PipelineTestGenerator, write_dataframe_fixture
 
 
 def pipeline_spec(
@@ -1033,3 +1033,17 @@ def test_generated_runtime_reads_every_json_source_orientation(
     assert pd.isna(actual["amount"].iloc[1])
     assert actual["enabled"].tolist() == [True, False]
     assert actual["event_time_text"].tolist() == payload["event_time_text"].tolist()
+
+
+
+def test_csv_generated_artifacts_omit_unused_sqlite_imports() -> None:
+    """Keep generated CSV pipeline and test imports minimal and lint-clean."""
+    spec = pipeline_spec()
+
+    generated_code = CodeGenerator().generate_code(spec)
+    generated_test = PipelineTestGenerator().generate_code(spec)
+
+    for artifact in (generated_code, generated_test):
+        assert "from contextlib import closing" not in artifact
+        assert "import sqlite3" not in artifact
+        ast.parse(artifact)

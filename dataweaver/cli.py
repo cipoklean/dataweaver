@@ -105,6 +105,18 @@ def _exit_with_error(message: str) -> None:
     raise typer.Exit(code=1)
 
 
+def _print_preview_result(result: BuildResult) -> None:
+    """Print bounded deterministic preview inputs and output."""
+    assert result.preview_inputs is not None
+    assert result.preview_output is not None
+    for title, dataframe in result.preview_inputs:
+        console.print(dataframe_preview_table(dataframe, title))
+    console.print(dataframe_preview_table(result.preview_output, "Output"))
+    rich_print(
+        "[bold green]Success:[/bold green] preview completed; no artifacts were saved."
+    )
+
+
 def _build_service() -> BuildService:
     """Create the production service while preserving module-level patch seams."""
     return BuildService(
@@ -236,14 +248,7 @@ def build(
             "[bold green]Success:[/bold green] dry run completed; no file was written."
         )
     elif preview:
-        assert result.preview_inputs is not None
-        assert result.preview_output is not None
-        for title, dataframe in result.preview_inputs:
-            console.print(dataframe_preview_table(dataframe, title))
-        console.print(dataframe_preview_table(result.preview_output, "Output"))
-        rich_print(
-            "[bold green]Success:[/bold green] preview completed; no artifacts were saved."
-        )
+        _print_preview_result(result)
     else:
         assert result.destination is not None
         rich_print(
@@ -261,6 +266,24 @@ def build(
             f"[bold]Run from {escape(str(run_directory))}:[/bold] "
             f"pytest {escape(result.generated_test.name)}"
         )
+
+
+@app.command()
+def preview(
+    spec_file: Path = typer.Argument(
+        ...,
+        help="Path to the plain-English spec file",
+    ),
+) -> None:
+    """Preview a generated pipeline against temporary deterministic fixtures."""
+    try:
+        result = _build_service().build(
+            BuildRequest(spec_file=spec_file, preview=True)
+        )
+    except Exception as exc:
+        _exit_with_error(str(exc))
+    _print_preview_result(result)
+    console.print(_pipeline_summary(result.spec))
 
 
 @app.command()

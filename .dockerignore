@@ -16,6 +16,7 @@ __pycache__
 build
 dist
 output
+.dataweaver
 tests
 semantic-review
 .DS_Store

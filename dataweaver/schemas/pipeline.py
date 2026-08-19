@@ -118,6 +118,7 @@ class _IOConfig(_StrictModel):
 
     @model_validator(mode="after")
     def validate_format_shape(self) -> _IOConfig:
+        """Require exactly the fields supported by the selected I/O format."""
         format_fields = {
             "csv": set(),
             "excel": {"sheet_name"},

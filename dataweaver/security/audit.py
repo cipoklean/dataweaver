@@ -17,7 +17,16 @@ from typing import Literal
 AuditStatus = Literal["success", "failure"]
 _AUDIT_FIELDS = ("spec_name", "user", "timestamp", "status", "rows_processed")
 _STATUSES = frozenset({"success", "failure"})
+_PRIVATE_FILE_MODE = 0o600
 _PROCESS_LOCK = threading.Lock()
+
+
+def _restrict_file_permissions(path: Path) -> None:
+    """Restrict one local audit or lock file to the current user."""
+    try:
+        os.chmod(path, _PRIVATE_FILE_MODE)
+    except OSError as error:
+        raise OSError(f"Could not secure local audit file '{path}'") from error
 
 
 def _non_empty_string(value: object, field: str) -> str:
@@ -103,6 +112,7 @@ class AuditLog(Mapping[str, object]):
 def _file_lock(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with _PROCESS_LOCK, path.open("a+b") as lock_file:
+        _restrict_file_permissions(path)
         lock_file.seek(0, os.SEEK_END)
         if lock_file.tell() == 0:
             lock_file.write(b"\0")
@@ -174,6 +184,7 @@ class AuditLogger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with _file_lock(self._lock_path):
             with self.path.open("ab") as audit_file:
+                _restrict_file_permissions(self.path)
                 audit_file.write(encoded)
                 audit_file.flush()
                 os.fsync(audit_file.fileno())
@@ -187,6 +198,7 @@ class AuditLogger:
             return []
 
         with _file_lock(self._lock_path):
+            _restrict_file_permissions(self.path)
             try:
                 lines = self.path.read_text(encoding="utf-8").splitlines()
             except UnicodeDecodeError as error:

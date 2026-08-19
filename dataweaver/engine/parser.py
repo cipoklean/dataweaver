@@ -26,6 +26,7 @@ class OpenAIChatClient:
         self._client = client
 
     def complete(self, *, messages: list[dict[str, str]], model: str) -> str:
+        """Request one JSON-formatted completion from the OpenAI-compatible client."""
         response = self._client.chat.completions.create(
             model=model,
             messages=messages,
@@ -45,6 +46,7 @@ class AnthropicMessagesClient:
         self._client = client
 
     def complete(self, *, messages: list[dict[str, str]], model: str) -> str:
+        """Request one completion from the native Anthropic messages client."""
         system_parts = [
             message["content"] for message in messages if message["role"] == "system"
         ]

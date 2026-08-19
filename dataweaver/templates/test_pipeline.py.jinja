@@ -1,12 +1,13 @@
 """Generated pytest verification for a DataWeaver pipeline."""
 
-from contextlib import closing
-{% if spec.sources is not none %}import json
+{% set uses_sqlite_sink = spec.sink.type == "sqlite" %}
+{% if uses_sqlite_sink %}from contextlib import closing
+{% endif %}{% if spec.sources is not none %}import json
 {% endif %}import os
 from pathlib import Path
 import signal
-import sqlite3
-import subprocess
+{% if uses_sqlite_sink %}import sqlite3
+{% endif %}import subprocess
 import sys
 
 import pandas as pd

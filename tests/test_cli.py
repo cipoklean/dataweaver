@@ -449,6 +449,26 @@ def test_preview_cli_renders_input_output_without_saved_artifacts(
     assert not (tmp_path / "generated_pipeline.py").exists()
 
 
+def test_preview_command_renders_input_output_without_saved_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expose preview as a first-class CLI command as well as a build mode."""
+    spec_file = tmp_path / "pipeline.txt"
+    spec_file.write_text(
+        "Keep customers who are at least 18 years old.", encoding="utf-8"
+    )
+    install_successful_parser(monkeypatch, pipeline_spec())
+
+    result = runner.invoke(cli.app, ["preview", str(spec_file)])
+
+    assert result.exit_code == 0, result.output
+    assert "Input" in result.output
+    assert "Output" in result.output
+    assert "preview completed; no artifacts were saved" in result.output
+    assert not (tmp_path / "generated_pipeline.py").exists()
+
+
 def test_history_diff_and_rollback_cli_forms(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -85,6 +85,12 @@ Use `--preview` to generate and execute the standalone pipeline against determin
 dataweaver build specs/example_etl_spec.txt --preview
 ```
 
+The equivalent first-class preview command is:
+
+```console
+dataweaver preview specs/example_etl_spec.txt
+```
+
 Every successfully parsed normal build, including `--dry-run`, records immutable local versions under `.dataweaver/versions/`; unchanged latest versions are deduplicated. Preview is excluded. Inspect, compare, or atomically restore specification text with:
 
 ```console
@@ -170,6 +176,7 @@ The complete root CLI syntax is:
 ```console
 dataweaver --help
 dataweaver build SPEC_FILE [--output OUTPUT.py] [--dry-run] [--with-tests] [--preview]
+dataweaver preview SPEC_FILE
 dataweaver history SPEC_FILE
 dataweaver diff VERSION_1 VERSION_2
 dataweaver rollback VERSION_ID

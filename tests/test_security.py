@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import multiprocessing
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -352,3 +353,34 @@ def test_build_service_attempts_audit_only_once_when_logging_fails(
         )
 
     assert audit.calls == 1
+
+
+
+def test_masking_pathological_values_fails_closed_without_crashing() -> None:
+    """Use a full mask when an untrusted scalar cannot be represented safely."""
+
+    class Unprintable:
+        def __str__(self) -> str:
+            raise RuntimeError("secret conversion failed")
+
+    dataframe = pd.DataFrame({"value": [Unprintable()]})
+
+    for strategy in ("partial", "hash"):
+        masked = DataMasker.mask_column(dataframe, "value", strategy)
+        assert masked.loc[0, "value"] == "***"
+
+
+def test_audit_log_and_lock_files_are_created_with_private_permissions(
+    tmp_path: Path,
+) -> None:
+    """Protect local audit metadata from other users where the platform supports it."""
+    path = tmp_path / "audit.log"
+    AuditLogger(path, user_resolver=lambda: "tester").log("spec", "success", 0)
+
+    assert path.is_file()
+    assert Path(f"{path}.lock").is_file()
+    if os.name != "nt":
+        import stat
+
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(Path(f"{path}.lock").stat().st_mode) == 0o600
