@@ -15,7 +15,7 @@ from dataweaver.dashboard.components import (
     render_clipboard_button,
     run_generated_verification,
 )
-from dataweaver.engine import CodeGenerator, SpecParser
+from dataweaver.engine import CodeGenerator, SpecParser, SpecParsingError
 from dataweaver.security import AuditLogger
 from dataweaver.versioning import VersionStore
 
@@ -185,6 +185,12 @@ def _generate_pipeline(
     state["generated_spec_text"] = None
     try:
         parsed_spec = parser_factory().parse(text)
+    except SpecParsingError as error:
+        state["generation_error"] = (
+            f"Could not parse the specification: LLM did not return a valid "
+            f"pipeline specification after {error.attempts} attempt(s)."
+        )
+        return
     except Exception as error:
         state["generation_error"] = _safe_error(
             "Could not parse the specification", error

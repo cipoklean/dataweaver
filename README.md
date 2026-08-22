@@ -2,7 +2,23 @@
 
 DataWeaver converts plain-English ETL instructions into deterministic, standalone Python/Pandas pipelines. It can be used as a CLI, imported as a Python library, run in CI/CD, or packaged in Docker.
 
-## Integration
+## Installation & Quick Start
+
+### Judge Quick Start (no API key required)
+
+The fastest way to see DataWeaver work without configuring an LLM provider:
+
+1. Open `demos/single-source/` in this repository.
+2. Run the pre-built proof:
+   ```console
+   cd demos/single-source
+   python -m pytest test_pipeline.py -q
+   ```
+   This runs the generated standalone pipeline against stored deterministic fixtures and compares the serialized output with the expected artifact. It does not call any LLM, does not need credentials, and does not modify the repository.
+3. Read `pipeline_steps.md` for a one-page description of what the pipeline does and why each step is there.
+4. Read `generated_pipeline.py` and `test_pipeline.py` to see the standalone code and the verification it carries.
+
+That is the no-setup path. To run DataWeaver against your own plain-English specification, see the provider configuration below.
 
 ### Install from GitHub
 
@@ -159,7 +175,7 @@ dataweaver rollback VERSION_ID
 
 `history` is newest-first for the normalized specification path, `diff` compares both text and parsed structure, and `rollback` atomically restores the selected text to its recorded source path and records the rollback as a new version. Versions are local files rather than a remote collaboration or access-control system.
 
-## Web Dashboard
+## Web Dashboard (local only — no auth, no remote host)
 
 Launch the blocking local dashboard with:
 
@@ -167,9 +183,35 @@ Launch the blocking local dashboard with:
 dataweaver dashboard
 ```
 
-The command runs the installed app with the current Python interpreter and binds Streamlit to `http://localhost:8501`. It does not import Streamlit into the CLI process and does not expose a remote host. The dashboard keeps the current plain-English text, parsed model, generated Python, and verification result in session state; it uses the configured `SpecParser` and `CodeGenerator`, displays syntax-highlighted Python, bounded version/audit tables, and a Graphviz source-to-transform-to-sink DAG. Secondary sources connect to every join whose path has the same normalized physical identity. Plugin labels show only the plugin name and mask labels only the strategy—never plugin parameters, mask columns, scalar values, or raw dataframe contents.
+The command runs the installed app with the current Python interpreter and binds
+Streamlit to `http://localhost:8501`. It does not import Streamlit into the CLI
+process and does not expose a remote host. The dashboard keeps the current
+plain-English text, parsed model, generated Python, and verification result in
+session state; it uses the configured `SpecParser` and `CodeGenerator`, displays
+syntax-highlighted Python, bounded version/audit tables, and a Graphviz
+source-to-transform-to-sink DAG. Secondary sources connect to every join whose
+path has the same normalized physical identity. Plugin labels show only the
+plugin name and mask labels only the strategy—never plugin parameters, mask
+columns, scalar values, or raw dataframe contents.
 
-After generation, the dashboard runs deterministic fixture creation, trusted-plugin oracle work, generated-test setup, and pytest inside one isolated child-process tree with a 30-second outer timeout. Timeout cleanup terminates that tree before removing all temporary artifacts. The UI never displays child output or exception text: it reports only fixed status messages and allowlisted pytest result counts. Successful verification records the verified output row count; failed attempts record zero. Editing the specification invalidates prior code, DAG, and verification results. Install the test extra (`python -m pip install -e ".[test]"`) to make pytest available; without pytest, verification reports a failure rather than crashing the app. LLM provider credentials are still required for parsing. The launcher explicitly runs Streamlit headlessly, stays bound to localhost, and does not open a browser. This dashboard is a local authoring tool: it has no authentication, remote deployment, concurrent editing, persistent generated code, production-data preview, or sandbox for trusted plugins.
+After generation, the dashboard runs deterministic fixture creation,
+trusted-plugin oracle work, generated-test setup, and pytest inside one isolated
+child-process tree with a 30-second outer timeout. Timeout cleanup terminates
+that tree before removing all temporary artifacts. The UI never displays child
+output or exception text: it reports only fixed status messages and allowlisted
+pytest result counts. Successful verification records the verified output row
+count; failed attempts record zero. Editing the specification invalidates prior
+code, DAG, and verification results. Install the test extra (`python -m pip
+install -e ".[test]"`) to make pytest available; without pytest, verification
+reports a failure rather than crashing the app. LLM provider credentials are
+still required for parsing. The launcher explicitly runs Streamlit headlessly,
+stays bound to localhost, and does not open a browser.
+
+**Scope note:** this dashboard is a local authoring tool. It has no
+authentication, no remote deployment, no concurrent editing, no persistent
+generated code, no production-data preview, and no sandbox for trusted plugins.
+It is not a hosted product judges can reach over the network; it runs on
+`localhost:8501` on the machine where `dataweaver dashboard` was launched.
 
 The complete root CLI syntax is:
 
@@ -189,6 +231,19 @@ dataweaver dashboard
 ```
 
 `--dry-run`, `--preview`, and `--with-tests` are separate modes; preview cannot be combined with output, dry-run, or test artifacts, and dry-run cannot be combined with test artifacts.
+
+## How This Project Was Built with Kiro
+
+DataWeaver was built spec-first with Kiro. The spec documents that drove
+implementation live in `.kiro/specs/`. Those files are real working content, not
+placeholders — they were authored and iterated on during the build and remain in
+the repository so judges can see how the project was specified before it was
+implemented.
+
+The Kiro hooks in `.kiro/hooks/` wire pytest runs and README updates to file
+writes, so the working-tree stays aligned with the spec as the project evolves.
+The agent config in `.kiro/agents/dataweaver.json` and the CLI settings in
+`.kiro/settings/` are included so the workspace setup is reproducible.
 
 ## Plugin System
 
